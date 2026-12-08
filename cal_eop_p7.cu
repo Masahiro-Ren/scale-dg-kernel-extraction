@@ -90,7 +90,16 @@ __device__ __forceinline__ void node_to_rc(const int n, const int d, int &row,
   }
 }
 
-extern "C" __global__ void __launch_bounds__(NT)
+// On H100 (cc90) the kernel is register-capped at 2 blocks/SM (25%
+// occupancy) without a bound; forcing 3 blocks costs only ~8 B of spill
+// and lifts occupancy to 37.5%. Elsewhere (e.g. cc120) the cap is shared
+// memory, so the register pressure is left unconstrained.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+#define EOP_MIN_BLOCKS 3
+#else
+#define EOP_MIN_BLOCKS 2
+#endif
+extern "C" __global__ void __launch_bounds__(NT, EOP_MIN_BLOCKS)
 cal_eop_p7_kernel(double *__restrict__ dqdt,
                   const double *__restrict__ fx,
                   const double *__restrict__ fy,
