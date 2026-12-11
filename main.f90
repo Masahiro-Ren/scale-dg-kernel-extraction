@@ -20,6 +20,8 @@ program main
     normal_fn, Escale, Fscale, pos_en, update_halo
   use mod_advect3d_eq, only: &
     advect3d_eq_cal_tend
+  use mod_advect3d_eq_cuda, only: &
+    copy_q_to_device, copy_dqdt_to_host
   implicit none
 
   !-----------------------------------------------------------------------------
@@ -40,8 +42,11 @@ program main
 
   integer :: kelem
 
+  logical :: use_cuda_kernels = .false. !< TendencyKernel_Type = "CUDA"
+
   type(Timer) :: timer_main
   type(Timer) :: timer_cal_tend
+  type(Timer) :: timer_hostdev_copy
 
   !- Main program ----------------------------------------------------------
 
@@ -58,6 +63,14 @@ program main
     do stage = 1, RK_nstage
       call update_halo(q)
 
+      ! The CUDA kernels read q on the device. The copy comes after the halo
+      ! update, because the flux kernel reads the halo part of q through VMapP.
+      if ( use_cuda_kernels ) then
+        call Timer_start(timer_hostdev_copy)
+        call copy_q_to_device( q )
+        call Timer_stop(timer_hostdev_copy)
+      end if
+
       call Timer_start(timer_cal_tend)
       call advect3d_eq_cal_tend( dqdt,       & ! (out)
         q, u, v, w,                              & ! (in)
@@ -65,6 +78,13 @@ program main
         VMapM, VMapP, normal_fn, Escale, Fscale, & ! (in)
         Nq, Np, NfpTot, Ne, NeA )
       call Timer_stop(timer_cal_tend)
+
+      ! The RK update below runs on the host
+      if ( use_cuda_kernels ) then
+        call Timer_start(timer_hostdev_copy)
+        call copy_dqdt_to_host( dqdt )
+        call Timer_stop(timer_hostdev_copy)
+      end if
 
       !$omp parallel do
       do kelem=1, Ne
@@ -99,12 +119,16 @@ contains
     real(RP) :: vel_y = 1.0_RP
     real(RP) :: vel_z = 1.0_RP
     character(len=8) :: DGOptrKernel_OptType = "OPT1" ! GENERAL or OPT1
+    character(len=8) :: TendencyKernel_Type = "CPU"   ! CPU or CUDA
+    logical :: TendencyKernel_Check = .false.         ! Compare the CUDA kernels with the host kernels
 
     namelist /PARAM_ADVECT3D/ &
       NeX, NeY, NeZ, PolyOrder,   &
       dt, nstep, output_interval, &
       vel_x, vel_y, vel_z,        &
-      DGOptrKernel_OptType
+      DGOptrKernel_OptType,       &
+      TendencyKernel_Type,        &
+      TendencyKernel_Check
 
     integer :: fid
     integer :: ke, p
@@ -138,9 +162,6 @@ contains
     !- Initialize a DG operator module
     call dg_optr_kernel_setup( DGOptrKernel_OptType )
 
-    !- Initialize a advection equation module
-    call setup_advect3d_eq_setup()
-
     !- Set initial condition
 
     !$omp parallel do
@@ -161,6 +182,15 @@ contains
     call update_halo(v)
     call update_halo(w)
 
+    !- Initialize a advection equation module
+    !  (after the velocity is set: the CUDA kernels copy u, v, w to the device here, once)
+    use_cuda_kernels = ( trim(TendencyKernel_Type) == "CUDA" )
+    call setup_advect3d_eq_setup( TendencyKernel_Type, TendencyKernel_Check, & ! (in)
+      u, v, w,                                 & ! (in)
+      D1D, D1D_tr, Lift_mat,                   & ! (in)
+      VMapM, VMapP, normal_fn, Escale, Fscale, & ! (in)
+      Nq, Np, NfpTot, Ne, NeA )                  ! (in)
+
     call Timer_start(timer_main)
     return
   end subroutine init
@@ -175,6 +205,9 @@ contains
     write(*,'(A)') "= Report of execution time [sec]"
     write(*,'(A30,ES24.5)') "Main:", Timer_elapsed(timer_main)
     write(*,'(A30,ES24.5)') "Cal_tend:", Timer_elapsed(timer_cal_tend)
+    if ( use_cuda_kernels ) then
+      write(*,'(A30,ES24.5)') "Host <-> device copy:", Timer_elapsed(timer_hostdev_copy)
+    end if
 
     call setup_advect3d_eq_finalize()
     return

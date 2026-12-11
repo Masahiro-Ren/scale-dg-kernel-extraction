@@ -18,12 +18,74 @@ module mod_advect3d_eq
 
   type(Timer) :: timer_ebnd_flux
   type(Timer) :: timer_dqdt
+
+  integer :: tend_kernel_typeid !< The type ID of the tendency kernels
+
+  !> ID of the original kernels on the host
+  integer, parameter :: TEND_KERNEL_TYPEID_CPU  = 1
+  !> ID of the CUDA Fortran kernels (mod_advect3d_eq_cuda.cuf)
+  integer, parameter :: TEND_KERNEL_TYPEID_CUDA = 2
+
+  !- Comparison of the CUDA kernels with the host kernels (TendencyKernel_Check)
+  logical :: tend_kernel_check = .false.
+  integer :: check_ncall = 0
+  real(RP) :: check_flux_maxdiff = 0.0_RP, check_flux_maxref = 0.0_RP
+  real(RP) :: check_dqdt_maxdiff = 0.0_RP, check_dqdt_maxref = 0.0_RP
+  real(RP), allocatable :: check_flux_cuda(:,:), check_flux_ref(:,:)
+  real(RP), allocatable :: check_dqdt_cuda(:,:), check_dqdt_ref(:,:)
 contains
   !> Setup
+  !! u, v, w are constant in time. The CUDA kernels use the copy that is made here.
 !OCL SERIAL
-  subroutine setup_advect3d_eq_setup()
+  subroutine setup_advect3d_eq_setup( tend_kernel_type, tend_kernel_check_, & ! (in)
+    u, v, w,                                 & ! (in)
+    D1D, D1D_tr, Lift_mat,                   & ! (in)
+    VMapM, VMapP, normal_fn, Escale, Fscale, & ! (in)
+    Nq, Np, NfpTot, Ne, NeA )                  ! (in)
+    use, intrinsic :: iso_fortran_env, only: error_unit
+    use mod_advect3d_eq_cuda, only: advect3d_eq_cuda_setup
     implicit none
+    character(len=*), intent(in) :: tend_kernel_type
+    logical, intent(in) :: tend_kernel_check_
+    integer, intent(in) :: Nq
+    integer, intent(in) :: Np
+    integer, intent(in) :: NfpTot
+    integer, intent(in) :: Ne
+    integer, intent(in) :: NeA
+    real(RP), intent(in) :: u(Np,NeA)
+    real(RP), intent(in) :: v(Np,NeA)
+    real(RP), intent(in) :: w(Np,NeA)
+    real(RP), intent(in) :: D1D(Nq,Nq)
+    real(RP), intent(in) :: D1D_tr(Nq,Nq)
+    real(RP), intent(in) :: Lift_mat(Nq,Nq,Nq,6)
+    integer, intent(in) :: VMapM(NfpTot,Ne)
+    integer, intent(in) :: VMapP(NfpTot,Ne)
+    real(RP), intent(in) :: normal_fn(NfpTot,Ne,3)
+    real(RP), intent(in) :: Escale(Np,Ne,3)
+    real(RP), intent(in) :: Fscale(NfpTot,Ne)
     !------------------------------------------------------------------------------
+
+    select case( trim(tend_kernel_type) )
+    case ("CPU")
+      tend_kernel_typeid = TEND_KERNEL_TYPEID_CPU
+    case ("CUDA")
+      tend_kernel_typeid = TEND_KERNEL_TYPEID_CUDA
+      call advect3d_eq_cuda_setup( &
+        u, v, w,                                 & ! (in)
+        D1D, D1D_tr, Lift_mat,                   & ! (in)
+        VMapM, VMapP, normal_fn, Escale, Fscale, & ! (in)
+        Nq, Np, NfpTot, Ne, NeA )                  ! (in)
+
+      tend_kernel_check = tend_kernel_check_
+      if ( tend_kernel_check ) then
+        allocate( check_flux_cuda(NfpTot,Ne), check_flux_ref(NfpTot,Ne) )
+        allocate( check_dqdt_cuda(Np,NeA), check_dqdt_ref(Np,NeA) )
+      end if
+    case default
+      write(error_unit,'(2A)') "Error: unsupported TendencyKernel_Type: ", trim(tend_kernel_type)
+      flush(error_unit)
+      error stop 1
+    end select
     return
   end subroutine setup_advect3d_eq_setup
   !> Finalize
@@ -33,17 +95,29 @@ contains
     !------------------------------------------------------------------------------
     write(*,'(A30,ES24.5)') "Element boundary flux:", Timer_elapsed(timer_ebnd_flux)
     write(*,'(A30,ES24.5)') "Volume derivate + surface lift:", Timer_elapsed(timer_dqdt)
+    if ( tend_kernel_check ) then
+      write(*,'(A,I0,A)') "= CUDA kernels compared with the host kernels (", check_ncall, " calls)"
+      write(*,'(A30,ES12.3,A,ES12.3)') "Element boundary flux:", &
+        check_flux_maxdiff, "  max|diff|, max|host| =", check_flux_maxref
+      write(*,'(A30,ES12.3,A,ES12.3)') "dqdt:", &
+        check_dqdt_maxdiff, "  max|diff|, max|host| =", check_dqdt_maxref
+    end if
     return
   end subroutine setup_advect3d_eq_finalize
 
   !> Calculate the tendency of 3D advection equation
+  !!
+  !! The CUDA kernels work on the device copies of the fields: the caller copies q
+  !! to the device before this call and dqdt to the host after it
+  !! (copy_q_to_device, copy_dqdt_to_host in the RK stage loop of main.f90).
 !OCL SERIAL
   subroutine advect3d_eq_cal_tend( dqdt, & ! (out)
     q, u, v, w,                              & ! (in)
     D1D, D1D_tr, Lift_mat,                   & ! (in)
     VMapM, VMapP, normal_fn, Escale, Fscale, & ! (in)
     Nq, Np, NfpTot, Ne, NeA )                  ! (in)
-
+    use mod_advect3d_eq_cuda, only: &
+      cal_elembnd_flux_cuda, cal_dqdt_cuda
      implicit none
     integer, intent(in) :: Nq
     integer, intent(in) :: Np
@@ -67,22 +141,88 @@ contains
 
     !------------------------------------------------------------
 
-    call Timer_start(timer_ebnd_flux)
-    call cal_elembnd_flux( ebnd_flux,   & ! (out)
-       q, u, v, w,                      & ! (in)
-       VMapM, VMapP, normal_fn, Fscale, & ! (in)
-       Np, NfpTot, Ne, NeA )
-    call Timer_stop(timer_ebnd_flux)
+    if ( tend_kernel_typeid == TEND_KERNEL_TYPEID_CUDA ) then
+      call Timer_start(timer_ebnd_flux)
+      call cal_elembnd_flux_cuda()
+      call Timer_stop(timer_ebnd_flux)
 
-    call Timer_start(timer_dqdt)
-    call cal_dqdt( dqdt,               & ! (out)
-       q, u, v, w,  ebnd_flux,         & ! (in)
-       D1D, D1D_tr, Lift_mat,          & ! (in)
-       Escale, Nq, Np, NfpTot, Ne, NeA ) ! (in)
-    call Timer_stop(timer_dqdt)
+      call Timer_start(timer_dqdt)
+      call cal_dqdt_cuda()
+      call Timer_stop(timer_dqdt)
+
+      if ( tend_kernel_check ) then
+        call check_cuda_kernels(                   &
+          q, u, v, w,                              & ! (in)
+          D1D, D1D_tr, Lift_mat,                   & ! (in)
+          VMapM, VMapP, normal_fn, Escale, Fscale, & ! (in)
+          Nq, Np, NfpTot, Ne, NeA )                  ! (in)
+      end if
+    else
+      call Timer_start(timer_ebnd_flux)
+      call cal_elembnd_flux( ebnd_flux,   & ! (out)
+         q, u, v, w,                      & ! (in)
+         VMapM, VMapP, normal_fn, Fscale, & ! (in)
+         Np, NfpTot, Ne, NeA )
+      call Timer_stop(timer_ebnd_flux)
+
+      call Timer_start(timer_dqdt)
+      call cal_dqdt( dqdt,               & ! (out)
+         q, u, v, w,  ebnd_flux,         & ! (in)
+         D1D, D1D_tr, Lift_mat,          & ! (in)
+         Escale, Nq, Np, NfpTot, Ne, NeA ) ! (in)
+      call Timer_stop(timer_dqdt)
+    end if
 
      return
   end subroutine advect3d_eq_cal_tend
+
+  !> Compare the results of the CUDA kernels with the host kernels (TendencyKernel_Check).
+  !! The largest differences are reported at exit.
+  subroutine check_cuda_kernels(             &
+    q, u, v, w,                              & ! (in)
+    D1D, D1D_tr, Lift_mat,                   & ! (in)
+    VMapM, VMapP, normal_fn, Escale, Fscale, & ! (in)
+    Nq, Np, NfpTot, Ne, NeA )                  ! (in)
+    use mod_advect3d_eq_cuda, only: copy_ebnd_flux_to_host, copy_dqdt_to_host
+    implicit none
+    integer, intent(in) :: Nq
+    integer, intent(in) :: Np
+    integer, intent(in) :: NfpTot
+    integer, intent(in) :: Ne
+    integer, intent(in) :: NeA
+    real(RP), intent(in) :: q(Np,NeA)
+    real(RP), intent(in) :: u(Np,NeA)
+    real(RP), intent(in) :: v(Np,NeA)
+    real(RP), intent(in) :: w(Np,NeA)
+    real(RP), intent(in) :: D1D(Nq,Nq)
+    real(RP), intent(in) :: D1D_tr(Nq,Nq)
+    real(RP), intent(in) :: Lift_mat(Nq,Nq,Nq,6)
+    integer, intent(in) :: VMapM(NfpTot,Ne)
+    integer, intent(in) :: VMapP(NfpTot,Ne)
+    real(RP), intent(in) :: normal_fn(NfpTot,Ne,3)
+    real(RP), intent(in) :: Escale(Np,Ne,3)
+    real(RP), intent(in) :: Fscale(NfpTot,Ne)
+    !------------------------------------------------------------
+
+    call copy_ebnd_flux_to_host( check_flux_cuda )
+    call copy_dqdt_to_host( check_dqdt_cuda )
+
+    call cal_elembnd_flux( check_flux_ref, & ! (out)
+       q, u, v, w,                         & ! (in)
+       VMapM, VMapP, normal_fn, Fscale,    & ! (in)
+       Np, NfpTot, Ne, NeA )
+    call cal_dqdt( check_dqdt_ref,         & ! (out)
+       q, u, v, w, check_flux_ref,         & ! (in)
+       D1D, D1D_tr, Lift_mat,              & ! (in)
+       Escale, Nq, Np, NfpTot, Ne, NeA )     ! (in)
+
+    check_ncall = check_ncall + 1
+    check_flux_maxdiff = max( check_flux_maxdiff, maxval(abs( check_flux_cuda(:,:) - check_flux_ref(:,:) )) )
+    check_flux_maxref  = max( check_flux_maxref,  maxval(abs( check_flux_ref(:,:) )) )
+    check_dqdt_maxdiff = max( check_dqdt_maxdiff, maxval(abs( check_dqdt_cuda(:,1:Ne) - check_dqdt_ref(:,1:Ne) )) )
+    check_dqdt_maxref  = max( check_dqdt_maxref,  maxval(abs( check_dqdt_ref(:,1:Ne) )) )
+    return
+  end subroutine check_cuda_kernels
 
   !> Calculate the element boundary flux
 !OCL SERIAL

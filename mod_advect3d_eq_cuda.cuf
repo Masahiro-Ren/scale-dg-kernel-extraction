@@ -1,0 +1,346 @@
+!-------------------------------------------------------------------------------
+!> module advect3d_eq_cuda
+!!
+!! @par Description
+!!      CUDA Fortran version of the two kernels called by advect3d_eq_cal_tend
+!!      (mod_advect3d_eq.f90):
+!!
+!!        cal_elembnd_flux_kernel : numerical flux at the face nodes
+!!        cal_dqdt_kernel         : volume flux divergence + surface lifting
+!!
+!!      Both are direct ports of the Fortran loops: same data layout, same
+!!      VMapM/VMapP indirect addressing, same sum-factorized differentiation,
+!!      and the arithmetic is left to the compiler as in the CPU code.
+!!
+!!      advect3d_eq_cal_tend calls them through cal_elembnd_flux_cuda and
+!!      cal_dqdt_cuda.  The device arrays are module variables of this file,
+!!      because mod_advect3d_eq.f90 must also compile without CUDA Fortran.
+!!
+!!      The velocity (u, v, w) is constant in time and is copied to the device
+!!      once at setup, together with the mesh data.  The time loop (RK update,
+!!      halo update) still runs on the host, so main.f90 copies q to the device
+!!      and dqdt back to the host at every RK stage (copy_q_to_device,
+!!      copy_dqdt_to_host).
+!!
+!!      Build with nvfortran and -cuda; other builds link
+!!      mod_advect3d_eq_cuda_stub.f90 instead.
+!<
+module mod_advect3d_eq_cuda
+  use cudafor
+  use mod_common, only: RP
+  implicit none
+  private
+
+  public :: advect3d_eq_cuda_setup
+  public :: cal_elembnd_flux_cuda
+  public :: cal_dqdt_cuda
+  public :: copy_q_to_device
+  public :: copy_dqdt_to_host
+  public :: copy_ebnd_flux_to_host
+
+  !> Threads per block of the flux kernel (one thread per face node)
+  integer, parameter :: FLUX_BLOCK_SIZE = 256
+  !> Target number of threads per block of the dqdt kernel. A block holds
+  !! as many whole elements (Nq*Nq threads each) as fit, at least one.
+  integer, parameter :: DQDT_BLOCK_SIZE_TARGET = 128
+
+  integer :: Nq_, Np_, NfpTot_, Ne_, NeA_
+  integer :: dqdt_epb         !< Elements per thread block in the dqdt kernel
+  integer :: dqdt_smem_bytes  !< Shared memory per thread block in the dqdt kernel
+
+  !- Fields that change in time: q comes from the host and dqdt goes back at every RK stage
+  real(RP), device, allocatable :: q_d(:,:)                               ! (Np,NeA)
+  real(RP), device, allocatable :: ebnd_flux_d(:,:)                       ! (NfpTot,Ne)
+  real(RP), device, allocatable :: dqdt_d(:,:)                            ! (Np,Ne)
+
+  !- Velocity, mesh and reference-element data (copied once at setup)
+  real(RP), device, allocatable :: u_d(:,:), v_d(:,:), w_d(:,:)           ! (Np,NeA)
+  real(RP), device, allocatable :: D1D_d(:,:), D1D_tr_d(:,:)              ! (Nq,Nq)
+  real(RP), device, allocatable :: Lift_mat_d(:,:,:,:)                    ! (Nq,Nq,Nq,6)
+  integer,  device, allocatable :: VMapM_d(:,:), VMapP_d(:,:)             ! (NfpTot,Ne)
+  real(RP), device, allocatable :: normal_fn_d(:,:,:)                     ! (NfpTot,Ne,3)
+  real(RP), device, allocatable :: Escale_d(:,:,:)                        ! (Np,Ne,3)
+  real(RP), device, allocatable :: Fscale_d(:,:)                          ! (NfpTot,Ne)
+
+contains
+  !> Allocate the device arrays and copy the data that is constant in time to the device.
+  !! u, v, w must include their halo part, because VMapP points into it for
+  !! the faces on the domain boundary.
+  subroutine advect3d_eq_cuda_setup( &
+    u, v, w,                                 & ! (in)
+    D1D, D1D_tr, Lift_mat,                   & ! (in)
+    VMapM, VMapP, normal_fn, Escale, Fscale, & ! (in)
+    Nq, Np, NfpTot, Ne, NeA )                  ! (in)
+    implicit none
+    integer, intent(in) :: Nq
+    integer, intent(in) :: Np
+    integer, intent(in) :: NfpTot
+    integer, intent(in) :: Ne
+    integer, intent(in) :: NeA
+    real(RP), intent(in) :: u(Np,NeA)
+    real(RP), intent(in) :: v(Np,NeA)
+    real(RP), intent(in) :: w(Np,NeA)
+    real(RP), intent(in) :: D1D(Nq,Nq)
+    real(RP), intent(in) :: D1D_tr(Nq,Nq)
+    real(RP), intent(in) :: Lift_mat(Nq,Nq,Nq,6)
+    integer, intent(in) :: VMapM(NfpTot,Ne)
+    integer, intent(in) :: VMapP(NfpTot,Ne)
+    real(RP), intent(in) :: normal_fn(NfpTot,Ne,3)
+    real(RP), intent(in) :: Escale(Np,Ne,3)
+    real(RP), intent(in) :: Fscale(NfpTot,Ne)
+
+    integer :: istat
+    !------------------------------------------------------------------------------
+
+    Nq_ = Nq; Np_ = Np; NfpTot_ = NfpTot; Ne_ = Ne; NeA_ = NeA
+
+    allocate( q_d(Np,NeA), u_d(Np,NeA), v_d(Np,NeA), w_d(Np,NeA) )
+    allocate( ebnd_flux_d(NfpTot,Ne), dqdt_d(Np,Ne) )
+
+    allocate( D1D_d(Nq,Nq), D1D_tr_d(Nq,Nq), Lift_mat_d(Nq,Nq,Nq,6) )
+    allocate( VMapM_d(NfpTot,Ne), VMapP_d(NfpTot,Ne) )
+    allocate( normal_fn_d(NfpTot,Ne,3), Escale_d(Np,Ne,3), Fscale_d(NfpTot,Ne) )
+
+    u_d        = u
+    v_d        = v
+    w_d        = w
+    D1D_d      = D1D
+    D1D_tr_d   = D1D_tr
+    Lift_mat_d = Lift_mat
+    VMapM_d    = VMapM
+    VMapP_d    = VMapP
+    normal_fn_d = normal_fn
+    Escale_d   = Escale
+    Fscale_d   = Fscale
+
+    !- Launch configuration of the dqdt kernel.
+    !  The kernel keeps flux_x, flux_y, flux_z of each element in shared memory.
+    dqdt_epb = max( 1, DQDT_BLOCK_SIZE_TARGET / (Nq*Nq) )
+    dqdt_smem_bytes = 3 * 8 * Np * dqdt_epb
+
+    ! More than 48 KiB of shared memory per block (p >= 12) needs an explicit opt-in
+    istat = cudaFuncSetAttribute( cal_dqdt_kernel, &
+      cudaFuncAttributeMaxDynamicSharedMemorySize, dqdt_smem_bytes )
+    call check_cuda( istat, "cudaFuncSetAttribute" )
+
+    write(*,'(A,I0,A,I0,A)') "CUDA flux kernel: ", FLUX_BLOCK_SIZE, &
+      " threads/block, one thread per face node (", NfpTot*Ne, " face nodes)"
+    write(*,'(A,I0,A,I0,A,I0,A)') "CUDA dqdt kernel: ", Nq*Nq*dqdt_epb, " threads/block, ", &
+      dqdt_epb, " element(s)/block, ", dqdt_smem_bytes, " B shared memory/block"
+    return
+  end subroutine advect3d_eq_cuda_setup
+
+  !> Copy q from the host to the device. The halo part of the array is included
+  !! because VMapP points into it for the faces on the domain boundary.
+  subroutine copy_q_to_device( q )
+    implicit none
+    real(RP), intent(in) :: q(Np_,NeA_)
+    !------------------------------------------------------------------------------
+    q_d = q
+    return
+  end subroutine copy_q_to_device
+
+  !> Calculate the element boundary flux on the device (q_d -> ebnd_flux_d)
+  subroutine cal_elembnd_flux_cuda()
+    implicit none
+    integer :: Nfn
+    !------------------------------------------------------------------------------
+    Nfn = NfpTot_ * Ne_
+
+    call cal_elembnd_flux_kernel<<< (Nfn + FLUX_BLOCK_SIZE - 1) / FLUX_BLOCK_SIZE, FLUX_BLOCK_SIZE >>>( &
+      ebnd_flux_d,                              & ! (out)
+      q_d, u_d, v_d, w_d,                       & ! (in)
+      VMapM_d, VMapP_d, normal_fn_d, Fscale_d,  & ! (in)
+      Nfn )                                       ! (in)
+
+    call check_cuda( cudaDeviceSynchronize(), "cal_elembnd_flux_kernel" )
+    return
+  end subroutine cal_elembnd_flux_cuda
+
+  !> Calculate the volume derivative and apply surface lifting on the device
+  !! (q_d, ebnd_flux_d -> dqdt_d)
+  subroutine cal_dqdt_cuda()
+    implicit none
+    type(dim3) :: grid, tblock
+    !------------------------------------------------------------------------------
+    grid   = dim3( (Ne_ + dqdt_epb - 1) / dqdt_epb, 1, 1 )
+    tblock = dim3( Nq_, Nq_, dqdt_epb )
+
+    call cal_dqdt_kernel<<< grid, tblock, dqdt_smem_bytes >>>( &
+      dqdt_d,                                   & ! (out)
+      q_d, u_d, v_d, w_d, ebnd_flux_d,          & ! (in)
+      D1D_d, D1D_tr_d, Lift_mat_d, Escale_d,    & ! (in)
+      Nq_, Ne_, dqdt_epb )                        ! (in)
+
+    call check_cuda( cudaDeviceSynchronize(), "cal_dqdt_kernel" )
+    return
+  end subroutine cal_dqdt_cuda
+
+  !> Copy dqdt from the device to the host
+  subroutine copy_dqdt_to_host( dqdt )
+    implicit none
+    real(RP), intent(inout) :: dqdt(Np_,NeA_)
+    !------------------------------------------------------------------------------
+    dqdt(:,1:Ne_) = dqdt_d
+    return
+  end subroutine copy_dqdt_to_host
+
+  !> Copy the element boundary flux from the device to the host
+  !! (only needed for the comparison with the host kernels)
+  subroutine copy_ebnd_flux_to_host( ebnd_flux )
+    implicit none
+    real(RP), intent(out) :: ebnd_flux(NfpTot_,Ne_)
+    !------------------------------------------------------------------------------
+    ebnd_flux = ebnd_flux_d
+    return
+  end subroutine copy_ebnd_flux_to_host
+
+  !- Private subroutines -----------------------------------------
+
+  subroutine check_cuda( istat, what )
+    use, intrinsic :: iso_fortran_env, only: error_unit
+    implicit none
+    integer, intent(in) :: istat
+    character(len=*), intent(in) :: what
+    !------------------------------------------------------------------------------
+    if ( istat /= cudaSuccess ) then
+      write(error_unit,'(4A)') "CUDA error in ", what, ": ", trim(cudaGetErrorString(istat))
+      flush(error_unit)
+      error stop 1
+    end if
+    return
+  end subroutine check_cuda
+
+  !> Element boundary flux. One thread per face node, n = fp + (ke-1)*NfpTot.
+  attributes(global) subroutine cal_elembnd_flux_kernel( flux, & ! (out)
+    q_, u_, v_, w_,                  & ! (in)
+    VMapM, VMapP, normal_fn, Fscale, & ! (in)
+    Nfn                              ) ! (in)
+    implicit none
+    integer, value :: Nfn
+    real(RP), device :: flux(Nfn)
+    real(RP), device, intent(in) :: q_(*)
+    real(RP), device, intent(in) :: u_(*)
+    real(RP), device, intent(in) :: v_(*)
+    real(RP), device, intent(in) :: w_(*)
+    integer, device, intent(in) :: VMapM(Nfn)
+    integer, device, intent(in) :: VMapP(Nfn)
+    real(RP), device, intent(in) :: normal_fn(Nfn,3)
+    real(RP), device, intent(in) :: Fscale(Nfn)
+
+    integer :: n
+    integer :: iM, iP
+    real(RP) :: qM, qP
+    real(RP) :: VelM, VelP
+    real(RP) :: alpha
+    !------------------------------------------
+
+    n = (blockidx%x - 1) * blockdim%x + threadidx%x
+    if ( n <= Nfn ) then
+      iM = VMapM(n)
+      iP = VMapP(n)
+
+      qM = q_(iM)
+      qP = q_(iP)
+
+      VelM = &
+           u_(iM)*normal_fn(n,1) &
+         + v_(iM)*normal_fn(n,2) &
+         + w_(iM)*normal_fn(n,3)
+
+      VelP = &
+           u_(iP)*normal_fn(n,1) &
+         + v_(iP)*normal_fn(n,2) &
+         + w_(iP)*normal_fn(n,3)
+
+      alpha = 0.5_RP * abs( VelP + VelM )
+
+      flux(n) = 0.5_RP * Fscale(n) * ( &
+           qP * VelP                   &
+         - qM * VelM                   &
+         - alpha * ( qP - qM ) )
+    end if
+    return
+  end subroutine cal_elembnd_flux_kernel
+
+  !> Volume derivative + surface lifting.
+  !!
+  !! Thread block = (Nq, Nq, epb): thread (i,j,s) handles the nodes (i,j,1:Nq)
+  !! of the s-th element of the block. The work arrays flux_x, flux_y, flux_z
+  !! of cal_dqdt are needed by other threads of the same element, so they are
+  !! kept in shared memory; DxFlux, DyFlux, DzFlux and LiftBndFlux are scalars.
+  attributes(global) subroutine cal_dqdt_kernel( dqdt, & ! (out)
+    q, u, v, w, flux_bnd,          & ! (in)
+    D1D, D1D_tr, Lift_mat, Escale, & ! (in)
+    Nq, Ne, epb                    ) ! (in)
+    implicit none
+    integer, value :: Nq
+    integer, value :: Ne
+    integer, value :: epb
+    real(RP), device :: dqdt(Nq,Nq,Nq,Ne)
+    real(RP), device, intent(in) :: q(Nq,Nq,Nq,*)
+    real(RP), device, intent(in) :: u(Nq,Nq,Nq,*)
+    real(RP), device, intent(in) :: v(Nq,Nq,Nq,*)
+    real(RP), device, intent(in) :: w(Nq,Nq,Nq,*)
+    real(RP), device, intent(in) :: flux_bnd(Nq,Nq,6,Ne)
+    real(RP), device, intent(in) :: D1D(Nq,Nq)
+    real(RP), device, intent(in) :: D1D_tr(Nq,Nq)
+    real(RP), device, intent(in) :: Lift_mat(Nq,Nq,Nq,6)
+    real(RP), device, intent(in) :: Escale(Nq,Nq,Nq,Ne,3)
+
+    real(RP), shared :: flux_x(Nq,Nq,Nq,epb)
+    real(RP), shared :: flux_y(Nq,Nq,Nq,epb)
+    real(RP), shared :: flux_z(Nq,Nq,Nq,epb)
+
+    integer :: i, j, k, l, s
+    integer :: ke
+    real(RP) :: DxFlux, DyFlux, DzFlux
+    real(RP) :: LiftBndFlux
+    !------------------------------------------------------------
+
+    i = threadidx%x
+    j = threadidx%y
+    s = threadidx%z
+    ke = (blockidx%x - 1) * epb + s
+
+    if ( ke <= Ne ) then
+      do k = 1, Nq
+        flux_x(i,j,k,s) = q(i,j,k,ke) * u(i,j,k,ke)
+        flux_y(i,j,k,s) = q(i,j,k,ke) * v(i,j,k,ke)
+        flux_z(i,j,k,s) = q(i,j,k,ke) * w(i,j,k,ke)
+      end do
+    end if
+
+    call syncthreads()
+
+    if ( ke <= Ne ) then
+      do k = 1, Nq
+        !- tensorprod_divlike_dirXYZ
+        DxFlux = D1D(i,1) * flux_x(1,j,k,s)
+        DyFlux = flux_y(i,1,k,s) * D1D_tr(1,j)
+        DzFlux = flux_z(i,j,1,s) * D1D_tr(1,k)
+        do l = 2, Nq
+          DxFlux = DxFlux + D1D(i,l) * flux_x(l,j,k,s)
+          DyFlux = DyFlux + flux_y(i,l,k,s) * D1D_tr(l,j)
+          DzFlux = DzFlux + flux_z(i,j,l,s) * D1D_tr(l,k)
+        end do
+
+        !- tensorprod_Lift_hexahedral
+        LiftBndFlux = &
+              Lift_mat(i,j,k,1)*flux_bnd(i,k,1,ke) &
+            + Lift_mat(i,j,k,2)*flux_bnd(j,k,2,ke) &
+            + Lift_mat(i,j,k,3)*flux_bnd(i,k,3,ke) &
+            + Lift_mat(i,j,k,4)*flux_bnd(j,k,4,ke) &
+            + Lift_mat(i,j,k,5)*flux_bnd(i,j,5,ke) &
+            + Lift_mat(i,j,k,6)*flux_bnd(i,j,6,ke)
+
+        dqdt(i,j,k,ke) = -( &
+             Escale(i,j,k,ke,1)*DxFlux &
+           + Escale(i,j,k,ke,2)*DyFlux &
+           + Escale(i,j,k,ke,3)*DzFlux &
+           + LiftBndFlux )
+      end do
+    end if
+    return
+  end subroutine cal_dqdt_kernel
+end module mod_advect3d_eq_cuda
