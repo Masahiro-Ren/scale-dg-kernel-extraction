@@ -18,6 +18,7 @@ module mod_advect3d_eq
 
   type(Timer) :: timer_ebnd_flux
   type(Timer) :: timer_dqdt
+  type(Timer) :: timer_tend_fused
 
   integer :: tend_kernel_typeid !< The type ID of the tendency kernels
 
@@ -25,6 +26,8 @@ module mod_advect3d_eq
   integer, parameter :: TEND_KERNEL_TYPEID_CPU  = 1
   !> ID of the CUDA Fortran kernels (mod_advect3d_eq_cuda.cuf)
   integer, parameter :: TEND_KERNEL_TYPEID_CUDA = 2
+  !> ID of the fused CUDA Fortran kernel (element boundary flux + dqdt in one kernel)
+  integer, parameter :: TEND_KERNEL_TYPEID_FUSED = 3
 
   !- Comparison of the CUDA kernels with the host kernels (TendencyKernel_Check)
   logical :: tend_kernel_check = .false.
@@ -43,7 +46,7 @@ contains
     VMapM, VMapP, normal_fn, Escale, Fscale, & ! (in)
     Nq, Np, NfpTot, Ne, NeA )                  ! (in)
     use, intrinsic :: iso_fortran_env, only: error_unit
-    use mod_advect3d_eq_cuda, only: advect3d_eq_cuda_setup
+    use mod_advect3d_eq_cuda, only: advect3d_eq_cuda_setup, advect3d_eq_cuda_fused_available
     implicit none
     character(len=*), intent(in) :: tend_kernel_type
     logical, intent(in) :: tend_kernel_check_
@@ -68,13 +71,24 @@ contains
     select case( trim(tend_kernel_type) )
     case ("CPU")
       tend_kernel_typeid = TEND_KERNEL_TYPEID_CPU
-    case ("CUDA")
+    case ("CUDA", "FUSED")
       tend_kernel_typeid = TEND_KERNEL_TYPEID_CUDA
+      if ( trim(tend_kernel_type) == "FUSED" ) tend_kernel_typeid = TEND_KERNEL_TYPEID_FUSED
+
       call advect3d_eq_cuda_setup( &
         u, v, w,                                 & ! (in)
         D1D, D1D_tr, Lift_mat,                   & ! (in)
         VMapM, VMapP, normal_fn, Escale, Fscale, & ! (in)
         Nq, Np, NfpTot, Ne, NeA )                  ! (in)
+
+      if ( tend_kernel_typeid == TEND_KERNEL_TYPEID_FUSED &
+           .and. .not. advect3d_eq_cuda_fused_available() ) then
+        write(error_unit,'(A,I0,A)') &
+          'Error: TendencyKernel_Type = "FUSED" is not available on this GPU for PolyOrder = ', &
+          Nq-1, ' (shared memory). Use TendencyKernel_Type = "CUDA".'
+        flush(error_unit)
+        error stop 1
+      end if
 
       tend_kernel_check = tend_kernel_check_
       if ( tend_kernel_check ) then
@@ -93,11 +107,16 @@ contains
   subroutine setup_advect3d_eq_finalize()
     implicit none
     !------------------------------------------------------------------------------
-    write(*,'(A30,ES24.5)') "Element boundary flux:", Timer_elapsed(timer_ebnd_flux)
-    write(*,'(A30,ES24.5)') "Volume derivate + surface lift:", Timer_elapsed(timer_dqdt)
+    if ( tend_kernel_typeid == TEND_KERNEL_TYPEID_FUSED ) then
+      write(*,'(A30,ES24.5)') "Fused boundary flux + dqdt:", Timer_elapsed(timer_tend_fused)
+    else
+      write(*,'(A30,ES24.5)') "Element boundary flux:", Timer_elapsed(timer_ebnd_flux)
+      write(*,'(A30,ES24.5)') "Volume derivate + surface lift:", Timer_elapsed(timer_dqdt)
+    end if
     if ( tend_kernel_check ) then
       write(*,'(A,I0,A)') "= CUDA kernels compared with the host kernels (", check_ncall, " calls)"
-      write(*,'(A30,ES12.3,A,ES12.3)') "Element boundary flux:", &
+      if ( tend_kernel_typeid == TEND_KERNEL_TYPEID_CUDA ) &
+        write(*,'(A30,ES12.3,A,ES12.3)') "Element boundary flux:", &
         check_flux_maxdiff, "  max|diff|, max|host| =", check_flux_maxref
       write(*,'(A30,ES12.3,A,ES12.3)') "dqdt:", &
         check_dqdt_maxdiff, "  max|diff|, max|host| =", check_dqdt_maxref
@@ -117,7 +136,7 @@ contains
     VMapM, VMapP, normal_fn, Escale, Fscale, & ! (in)
     Nq, Np, NfpTot, Ne, NeA )                  ! (in)
     use mod_advect3d_eq_cuda, only: &
-      cal_elembnd_flux_cuda, cal_dqdt_cuda
+      cal_elembnd_flux_cuda, cal_dqdt_cuda, cal_tend_fused_cuda
      implicit none
     integer, intent(in) :: Nq
     integer, intent(in) :: Np
@@ -141,7 +160,11 @@ contains
 
     !------------------------------------------------------------
 
-    if ( tend_kernel_typeid == TEND_KERNEL_TYPEID_CUDA ) then
+    if ( tend_kernel_typeid == TEND_KERNEL_TYPEID_FUSED ) then
+      call Timer_start(timer_tend_fused)
+      call cal_tend_fused_cuda()
+      call Timer_stop(timer_tend_fused)
+    else if ( tend_kernel_typeid == TEND_KERNEL_TYPEID_CUDA ) then
       call Timer_start(timer_ebnd_flux)
       call cal_elembnd_flux_cuda()
       call Timer_stop(timer_ebnd_flux)
@@ -149,14 +172,6 @@ contains
       call Timer_start(timer_dqdt)
       call cal_dqdt_cuda()
       call Timer_stop(timer_dqdt)
-
-      if ( tend_kernel_check ) then
-        call check_cuda_kernels(                   &
-          q, u, v, w,                              & ! (in)
-          D1D, D1D_tr, Lift_mat,                   & ! (in)
-          VMapM, VMapP, normal_fn, Escale, Fscale, & ! (in)
-          Nq, Np, NfpTot, Ne, NeA )                  ! (in)
-      end if
     else
       call Timer_start(timer_ebnd_flux)
       call cal_elembnd_flux( ebnd_flux,   & ! (out)
@@ -173,11 +188,20 @@ contains
       call Timer_stop(timer_dqdt)
     end if
 
+    if ( tend_kernel_check ) then
+      call check_cuda_kernels(                   &
+        q, u, v, w,                              & ! (in)
+        D1D, D1D_tr, Lift_mat,                   & ! (in)
+        VMapM, VMapP, normal_fn, Escale, Fscale, & ! (in)
+        Nq, Np, NfpTot, Ne, NeA )                  ! (in)
+    end if
+
      return
   end subroutine advect3d_eq_cal_tend
 
   !> Compare the results of the CUDA kernels with the host kernels (TendencyKernel_Check).
-  !! The largest differences are reported at exit.
+  !! The largest differences are reported at exit. The fused kernel has no boundary
+  !! flux on the device, so only dqdt is compared for it.
   subroutine check_cuda_kernels(             &
     q, u, v, w,                              & ! (in)
     D1D, D1D_tr, Lift_mat,                   & ! (in)
@@ -204,7 +228,6 @@ contains
     real(RP), intent(in) :: Fscale(NfpTot,Ne)
     !------------------------------------------------------------
 
-    call copy_ebnd_flux_to_host( check_flux_cuda )
     call copy_dqdt_to_host( check_dqdt_cuda )
 
     call cal_elembnd_flux( check_flux_ref, & ! (out)
@@ -217,8 +240,11 @@ contains
        Escale, Nq, Np, NfpTot, Ne, NeA )     ! (in)
 
     check_ncall = check_ncall + 1
-    check_flux_maxdiff = max( check_flux_maxdiff, maxval(abs( check_flux_cuda(:,:) - check_flux_ref(:,:) )) )
-    check_flux_maxref  = max( check_flux_maxref,  maxval(abs( check_flux_ref(:,:) )) )
+    if ( tend_kernel_typeid == TEND_KERNEL_TYPEID_CUDA ) then
+      call copy_ebnd_flux_to_host( check_flux_cuda )
+      check_flux_maxdiff = max( check_flux_maxdiff, maxval(abs( check_flux_cuda(:,:) - check_flux_ref(:,:) )) )
+      check_flux_maxref  = max( check_flux_maxref,  maxval(abs( check_flux_ref(:,:) )) )
+    end if
     check_dqdt_maxdiff = max( check_dqdt_maxdiff, maxval(abs( check_dqdt_cuda(:,1:Ne) - check_dqdt_ref(:,1:Ne) )) )
     check_dqdt_maxref  = max( check_dqdt_maxref,  maxval(abs( check_dqdt_ref(:,1:Ne) )) )
     return

@@ -4,7 +4,7 @@
 !! @par Description
 !!      Placeholder for mod_advect3d_eq_cuda.cuf in builds without CUDA Fortran.
 !!      It keeps the interface so that the CPU build links; selecting
-!!      TendencyKernel_Type = "CUDA" at run time stops with an error.
+!!      TendencyKernel_Type = "CUDA" or "FUSED" at run time stops with an error.
 !<
 module mod_advect3d_eq_cuda
   use mod_common, only: RP
@@ -12,8 +12,10 @@ module mod_advect3d_eq_cuda
   private
 
   public :: advect3d_eq_cuda_setup
+  public :: advect3d_eq_cuda_fused_available
   public :: cal_elembnd_flux_cuda
   public :: cal_dqdt_cuda
+  public :: cal_tend_fused_cuda
   public :: copy_q_to_device
   public :: copy_dqdt_to_host
   public :: copy_ebnd_flux_to_host
@@ -45,6 +47,21 @@ contains
     call no_cuda()
     return
   end subroutine advect3d_eq_cuda_setup
+
+  function advect3d_eq_cuda_fused_available() result( available )
+    implicit none
+    logical :: available
+    !------------------------------------------------------------------------------
+    available = .false.
+    return
+  end function advect3d_eq_cuda_fused_available
+
+  subroutine cal_tend_fused_cuda()
+    implicit none
+    !------------------------------------------------------------------------------
+    call no_cuda()
+    return
+  end subroutine cal_tend_fused_cuda
 
   subroutine cal_elembnd_flux_cuda()
     implicit none
@@ -88,7 +105,7 @@ contains
     use, intrinsic :: iso_fortran_env, only: error_unit
     implicit none
     !------------------------------------------------------------------------------
-    write(error_unit,'(A)') 'Error: TendencyKernel_Type = "CUDA" requires a CUDA Fortran build.'
+    write(error_unit,'(A)') 'Error: TendencyKernel_Type = "CUDA" or "FUSED" requires a CUDA Fortran build.'
     write(error_unit,'(A)') '       make FC=nvfortran FFLAGS="-O3 -mp -cuda -gpu=cc120"'
     flush(error_unit)
     error stop 1
