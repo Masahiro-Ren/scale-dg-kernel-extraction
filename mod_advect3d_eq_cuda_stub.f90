@@ -14,9 +14,11 @@ module mod_advect3d_eq_cuda
 
   public :: advect3d_eq_cuda_setup
   public :: advect3d_eq_cuda_fused_available
+  public :: advect3d_eq_cuda_tensorcore_available
   public :: cal_elembnd_flux_cuda
   public :: cal_dqdt_cuda
   public :: cal_dqdt_oddeven_cuda
+  public :: cal_dqdt_tensorcore_cuda
   public :: cal_tend_fused_cuda
   public :: cal_tend_fused_oddeven_cuda
   public :: copy_q_to_device
@@ -59,6 +61,14 @@ contains
     return
   end function advect3d_eq_cuda_fused_available
 
+  function advect3d_eq_cuda_tensorcore_available() result( available )
+    implicit none
+    logical :: available
+    !------------------------------------------------------------------------------
+    available = .false.
+    return
+  end function advect3d_eq_cuda_tensorcore_available
+
   subroutine cal_tend_fused_cuda()
     implicit none
     !------------------------------------------------------------------------------
@@ -93,6 +103,13 @@ contains
     call no_cuda()
     return
   end subroutine cal_dqdt_oddeven_cuda
+
+  subroutine cal_dqdt_tensorcore_cuda()
+    implicit none
+    !------------------------------------------------------------------------------
+    call no_cuda()
+    return
+  end subroutine cal_dqdt_tensorcore_cuda
 
   subroutine copy_q_to_device( q )
     implicit none

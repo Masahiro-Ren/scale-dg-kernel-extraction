@@ -30,11 +30,16 @@
 !!                                  boundary flux in shared memory and the
 !!                                  odd-even derivatives.
 !!
+!!        cal_dqdt_tensorcore_kernel : cal_dqdt_kernel with the three 1D
+!!                                  derivatives as matrix products on the FP64
+!!                                  tensor cores (module wmma, shape m8n8k4).
+!!                                  The flux kernel stays as it is.
+!!
 !!      advect3d_eq_cal_tend calls them through cal_elembnd_flux_cuda and
-!!      cal_dqdt_cuda or cal_dqdt_oddeven_cuda, or through cal_tend_fused_cuda
-!!      or cal_tend_fused_oddeven_cuda.  The device arrays are module
-!!      variables of this file, because mod_advect3d_eq.f90 must also compile
-!!      without CUDA Fortran.
+!!      cal_dqdt_cuda, cal_dqdt_oddeven_cuda or cal_dqdt_tensorcore_cuda, or
+!!      through cal_tend_fused_cuda or cal_tend_fused_oddeven_cuda.  The device
+!!      arrays are module variables of this file, because mod_advect3d_eq.f90
+!!      must also compile without CUDA Fortran.
 !!
 !!      The velocity (u, v, w) is constant in time and is copied to the device
 !!      once at setup, together with the mesh data.  The time loop (RK update,
@@ -53,9 +58,11 @@ module mod_advect3d_eq_cuda
 
   public :: advect3d_eq_cuda_setup
   public :: advect3d_eq_cuda_fused_available
+  public :: advect3d_eq_cuda_tensorcore_available
   public :: cal_elembnd_flux_cuda
   public :: cal_dqdt_cuda
   public :: cal_dqdt_oddeven_cuda
+  public :: cal_dqdt_tensorcore_cuda
   public :: cal_tend_fused_cuda
   public :: cal_tend_fused_oddeven_cuda
   public :: copy_q_to_device
@@ -75,6 +82,14 @@ module mod_advect3d_eq_cuda
   integer, parameter :: FUSED_NQ_MAX = 16 !< Largest Nq of the fused kernel (length of its thread-private z-line)
   logical :: fused_available = .false. !< The device grants fused_smem_bytes per thread block to the fused kernels
 
+  !- Launch configuration of the tensor-core dqdt kernel
+  integer :: tc_nthreads   !< Threads per block: those of the dqdt kernel, rounded up to whole warps
+  integer :: tc_nrow       !< Nq rounded up to a multiple of 8 (rows of a tensor-core product)
+  integer :: tc_ninner     !< Nq rounded up to a multiple of 4 (inner length of a tensor-core product)
+  integer :: tc_ncol       !< Lines per direction in a thread block, rounded up to a multiple of 8
+  integer :: tc_smem_bytes !< Shared memory per thread block
+  logical :: tensorcore_available = .false. !< The device grants tc_smem_bytes per thread block
+
   !- Fields that change in time: q comes from the host and dqdt goes back at every RK stage
   real(RP), device, allocatable :: q_d(:,:)                               ! (Np,NeA)
   real(RP), device, allocatable :: ebnd_flux_d(:,:)                       ! (NfpTot,Ne)
@@ -84,6 +99,7 @@ module mod_advect3d_eq_cuda
   real(RP), device, allocatable :: u_d(:,:), v_d(:,:), w_d(:,:)           ! (Np,NeA)
   real(RP), device, allocatable :: D1D_d(:,:), D1D_tr_d(:,:)              ! (Nq,Nq)
   real(RP), device, allocatable :: D1D_even_d(:,:), D1D_odd_d(:,:)        ! ((Nq+1)/2,(Nq+1)/2)
+  real(RP), device, allocatable :: D1D_pad_d(:,:)                         ! (tc_nrow,tc_ninner), D1D padded with zeros
   real(RP), device, allocatable :: Lift_mat_d(:,:,:,:)                    ! (Nq,Nq,Nq,6)
   integer,  device, allocatable :: VMapM_d(:,:), VMapP_d(:,:)             ! (NfpTot,Ne)
   real(RP), device, allocatable :: normal_fn_d(:,:,:)                     ! (NfpTot,Ne,3)
@@ -119,6 +135,7 @@ contains
 
     real(RP) :: D1D_even((Nq+1)/2,(Nq+1)/2)
     real(RP) :: D1D_odd((Nq+1)/2,(Nq+1)/2)
+    real(RP), allocatable :: D1D_pad(:,:)
     integer :: istat
     !------------------------------------------------------------------------------
 
@@ -192,6 +209,34 @@ contains
       write(*,'(A,I0,A,I0)') "CUDA fused kernels: not available, they need ", &
         fused_smem_bytes, " B shared memory/block from the GPU and Nq <= ", FUSED_NQ_MAX
     end if
+
+    !- Launch configuration of the tensor-core dqdt kernel: the elements per block of the
+    !  dqdt kernel. A tensor-core product needs all 32 threads of a warp, 8 rows, 8 columns
+    !  and an inner length of 4, so the thread block and the matrices are rounded up.
+    !  Shared memory: the three flux matrices (tc_nrow x tc_ncol) and D1D (tc_nrow x tc_ninner).
+    tc_nthreads = 32 * ( ( Nq*Nq*dqdt_epb + 31 ) / 32 )
+    tc_nrow     = 8 * ( ( Nq + 7 ) / 8 )
+    tc_ninner   = 4 * ( ( Nq + 3 ) / 4 )
+    tc_ncol     = 8 * ( ( Nq*Nq*dqdt_epb + 7 ) / 8 )
+    tc_smem_bytes = ( 3 * tc_nrow * tc_ncol + tc_nrow * tc_ninner ) * 8
+
+    allocate( D1D_pad(tc_nrow,tc_ninner), D1D_pad_d(tc_nrow,tc_ninner) )
+    D1D_pad(:,:) = 0.0_RP
+    D1D_pad(1:Nq,1:Nq) = D1D(:,:)
+    D1D_pad_d = D1D_pad
+
+    istat = cudaFuncSetAttribute( cal_dqdt_tensorcore_kernel, &
+      cudaFuncAttributeMaxDynamicSharedMemorySize, tc_smem_bytes )
+    tensorcore_available = ( istat == cudaSuccess )
+
+    if ( tensorcore_available ) then
+      write(*,'(A,I0,A,I0,A,I0,A,I0,A)') "CUDA tensor-core dqdt kernel: ", tc_nthreads, " threads/block, ", &
+        dqdt_epb, " element(s)/block, ", tc_smem_bytes, " B shared memory/block, ", &
+        3 * (tc_ncol/8) * (tc_nrow/8) * (tc_ninner/4), " tensor-core products/block"
+    else
+      write(*,'(A,I0,A)') "CUDA tensor-core dqdt kernel: not available, it needs ", &
+        tc_smem_bytes, " B shared memory/block from the GPU"
+    end if
     return
   end subroutine advect3d_eq_cuda_setup
 
@@ -203,6 +248,15 @@ contains
     available = fused_available
     return
   end function advect3d_eq_cuda_fused_available
+
+  !> Whether the tensor-core dqdt kernel can run with this polynomial order on this GPU
+  function advect3d_eq_cuda_tensorcore_available() result( available )
+    implicit none
+    logical :: available
+    !------------------------------------------------------------------------------
+    available = tensorcore_available
+    return
+  end function advect3d_eq_cuda_tensorcore_available
 
   !> Copy q from the host to the device. The halo part of the array is included
   !! because VMapP points into it for the faces on the domain boundary.
@@ -268,6 +322,26 @@ contains
     call check_cuda( cudaDeviceSynchronize(), "cal_dqdt_oddeven_kernel" )
     return
   end subroutine cal_dqdt_oddeven_cuda
+
+  !> Calculate the volume derivative on the FP64 tensor cores and apply
+  !! surface lifting on the device (q_d, ebnd_flux_d -> dqdt_d)
+  subroutine cal_dqdt_tensorcore_cuda()
+    implicit none
+    type(dim3) :: grid, tblock
+    !------------------------------------------------------------------------------
+    grid   = dim3( (Ne_ + dqdt_epb - 1) / dqdt_epb, 1, 1 )
+    tblock = dim3( tc_nthreads, 1, 1 )
+
+    call cal_dqdt_tensorcore_kernel<<< grid, tblock, tc_smem_bytes >>>( &
+      dqdt_d,                                   & ! (out)
+      q_d, u_d, v_d, w_d, ebnd_flux_d,          & ! (in)
+      D1D_pad_d, Lift_mat_d, Escale_d,          & ! (in)
+      Nq_, Ne_, dqdt_epb,                       & ! (in)
+      tc_nrow, tc_ninner, tc_ncol )               ! (in)
+
+    call check_cuda( cudaDeviceSynchronize(), "cal_dqdt_tensorcore_kernel" )
+    return
+  end subroutine cal_dqdt_tensorcore_cuda
 
   !> Calculate the element boundary flux, the volume derivative and the surface lifting
   !! in one kernel on the device (q_d -> dqdt_d). ebnd_flux_d is not used.
@@ -1180,4 +1254,180 @@ contains
     end if
     return
   end subroutine cal_tend_fused_oddeven_kernel
+
+  !> Volume derivative on the FP64 tensor cores + surface lifting.
+  !!
+  !! The work per element is that of cal_dqdt_kernel. Only the three 1D derivatives
+  !! are done differently: as matrix products with D1D on the tensor cores.
+  !!
+  !! All lines of one direction in a thread block are the columns of one matrix:
+  !!
+  !!   flux(l,c,1)   x-lines, c = (j,k,s),   l = i
+  !!   flux(l,c,2)   y-lines, c = (i,k,s),   l = j
+  !!   flux(l,c,3)   z-lines, c = (i,j,s),   l = k
+  !!
+  !! so the derivative in every direction is the product D1D x flux(:,:,dir).
+  !! One tensor-core product (wmmaMatmul, shape m8n8k4) multiplies an 8x4 part of
+  !! D1D with a 4x8 part of the flux matrix and adds the result to an 8x8 part of
+  !! the derivative; all 32 threads of a warp work on it together. 8 columns need
+  !! Nrow/8 x Ninner/4 products: 2 at Nq = 8, 8 at Nq = 16.
+  !!
+  !! The products need 8 rows, 8 columns and an inner length of 4, so
+  !!   - D1D is padded with zeros to Nrow x Ninner (Nq rounded up to a multiple
+  !!     of 8 and of 4). The padding costs products without use unless Nq = 8 or 16.
+  !!   - the thread block is 1D and has whole warps. Thread t <= Nq*Nq*epb is the
+  !!     thread (i,j,s) of cal_dqdt_kernel and handles the nodes (i,j,1:Nq); the
+  !!     threads above it only take part in the products.
+  !!
+  !!   1. Thread (i,j,s) writes the flux at its nodes into the three matrices.
+  !!   2. Each warp takes groups of 8 columns. The derivative replaces the flux in
+  !!      shared memory: a warp reads its 8 columns before it writes them, and no
+  !!      other warp uses these columns.
+  !!   3. Thread (i,j,s) reads the three derivatives at its nodes and finishes them
+  !!      as cal_dqdt_kernel does (Escale, lifting).
+  attributes(global) subroutine cal_dqdt_tensorcore_kernel( dqdt, & ! (out)
+    q, u, v, w, flux_bnd,          & ! (in)
+    D1D_pad, Lift_mat, Escale,     & ! (in)
+    Nq, Ne, epb,                   & ! (in)
+    Nrow, Ninner, Ncol             ) ! (in)
+    use wmma
+    implicit none
+    integer, value :: Nq
+    integer, value :: Ne
+    integer, value :: epb
+    integer, value :: Nrow   ! Nq rounded up to a multiple of 8
+    integer, value :: Ninner ! Nq rounded up to a multiple of 4
+    integer, value :: Ncol   ! Nq*Nq*epb rounded up to a multiple of 8
+    real(RP), device :: dqdt(Nq,Nq,Nq,Ne)
+    real(RP), device, intent(in) :: q(Nq,Nq,Nq,*)
+    real(RP), device, intent(in) :: u(Nq,Nq,Nq,*)
+    real(RP), device, intent(in) :: v(Nq,Nq,Nq,*)
+    real(RP), device, intent(in) :: w(Nq,Nq,Nq,*)
+    real(RP), device, intent(in) :: flux_bnd(Nq,Nq,6,Ne)
+    real(RP), device, intent(in) :: D1D_pad(Nrow,Ninner)
+    real(RP), device, intent(in) :: Lift_mat(Nq,Nq,Nq,6)
+    real(RP), device, intent(in) :: Escale(Nq,Nq,Nq,Ne,3)
+
+    real(RP), shared :: flux(Nrow,Ncol,3) ! the flux, after step 2 its derivative
+    real(RP), shared :: Dmat(Nrow,Ninner) ! D1D padded with zeros
+
+    type(subMatrixA_m8n8k4_Real8_Cmajor) :: Dmat_part ! 8x4 part of Dmat
+    type(subMatrixB_m8n8k4_Real8_Cmajor) :: flux_part ! 4x8 part of flux
+    type(subMatrixC_m8n8k4_Real8)        :: deriv1    ! 8x8 part of the derivative, rows 1..8
+    type(subMatrixC_m8n8k4_Real8)        :: deriv2    ! rows 9..16 (Nrow = 16)
+
+    integer :: t, i, j, k, l, s, n
+    integer :: ke
+    integer :: cx, cy, cz
+    integer :: Nthr, Ngroup, warp, Nwarp, job, dir, c0
+    real(RP) :: DxFlux, DyFlux, DzFlux
+    real(RP) :: LiftBndFlux
+    !------------------------------------------------------------
+
+    t = threadidx%x
+    Nthr = Nq * Nq * epb
+
+    i = mod( t - 1, Nq ) + 1
+    j = mod( (t - 1) / Nq, Nq ) + 1
+    s = (t - 1) / (Nq * Nq) + 1
+    ke = (blockidx%x - 1) * epb + s
+
+    !- 1. Flux at the nodes (i,j,1:Nq) into the three matrices
+    if ( t <= Nthr ) then
+      cz = i + (j-1)*Nq + (s-1)*Nq*Nq
+      do k = 1, Nq
+        cx = j + (k-1)*Nq + (s-1)*Nq*Nq
+        cy = i + (k-1)*Nq + (s-1)*Nq*Nq
+        if ( ke <= Ne ) then
+          flux(i,cx,1) = q(i,j,k,ke) * u(i,j,k,ke)
+          flux(j,cy,2) = q(i,j,k,ke) * v(i,j,k,ke)
+          flux(k,cz,3) = q(i,j,k,ke) * w(i,j,k,ke)
+        else
+          flux(i,cx,1) = 0.0_RP
+          flux(j,cy,2) = 0.0_RP
+          flux(k,cz,3) = 0.0_RP
+        end if
+        ! The products read the rows up to Ninner: zero below the line
+        do l = Nq+1, Ninner
+          if ( i == 1 ) flux(l,cx,1) = 0.0_RP
+          if ( j == 1 ) flux(l,cy,2) = 0.0_RP
+        end do
+      end do
+      do l = Nq+1, Ninner
+        flux(l,cz,3) = 0.0_RP
+      end do
+    end if
+
+    ! ... and the columns that fill the last group of 8
+    if ( t <= Ncol - Nthr ) then
+      do l = 1, Ninner
+        flux(l,Nthr+t,1) = 0.0_RP
+        flux(l,Nthr+t,2) = 0.0_RP
+        flux(l,Nthr+t,3) = 0.0_RP
+      end do
+    end if
+
+    do n = t, Nrow*Ninner, blockdim%x
+      l = (n - 1) / Nrow + 1
+      Dmat(n-(l-1)*Nrow,l) = D1D_pad(n-(l-1)*Nrow,l)
+    end do
+
+    call syncthreads()
+
+    !- 2. Derivatives: D1D x flux(:,:,dir) for groups of 8 columns.
+    !     The warps share the 3*Ngroup groups of the three directions in turn.
+    warp   = (t - 1) / 32
+    Nwarp  = blockdim%x / 32
+    Ngroup = Ncol / 8
+    do job = warp + 1, 3*Ngroup, Nwarp
+      dir = (job - 1) / Ngroup + 1
+      c0  = 8 * mod( job - 1, Ngroup ) + 1
+
+      deriv1 = 0.0_RP
+      deriv2 = 0.0_RP
+      do l = 1, Ninner, 4
+        call wmmaLoadMatrix( flux_part, flux(l,c0,dir), Nrow )
+        call wmmaLoadMatrix( Dmat_part, Dmat(1,l), Nrow )
+        call wmmaMatmul( deriv1, Dmat_part, flux_part, deriv1 )
+        if ( Nrow == 16 ) then
+          call wmmaLoadMatrix( Dmat_part, Dmat(9,l), Nrow )
+          call wmmaMatmul( deriv2, Dmat_part, flux_part, deriv2 )
+        end if
+      end do
+      call wmmaStoreMatrix( flux(1,c0,dir), deriv1, Nrow )
+      if ( Nrow == 16 ) call wmmaStoreMatrix( flux(9,c0,dir), deriv2, Nrow )
+    end do
+
+    call syncthreads()
+
+    !- 3. Scaling and lifting at the nodes (i,j,1:Nq)
+    if ( t <= Nthr .and. ke <= Ne ) then
+      cz = i + (j-1)*Nq + (s-1)*Nq*Nq
+      do k = 1, Nq
+        cx = j + (k-1)*Nq + (s-1)*Nq*Nq
+        cy = i + (k-1)*Nq + (s-1)*Nq*Nq
+
+        !- tensorprod_divlike_dirXYZ
+        DxFlux = flux(i,cx,1)
+        DyFlux = flux(j,cy,2)
+        DzFlux = flux(k,cz,3)
+
+        !- tensorprod_Lift_hexahedral
+        LiftBndFlux = &
+              Lift_mat(i,j,k,1)*flux_bnd(i,k,1,ke) &
+            + Lift_mat(i,j,k,2)*flux_bnd(j,k,2,ke) &
+            + Lift_mat(i,j,k,3)*flux_bnd(i,k,3,ke) &
+            + Lift_mat(i,j,k,4)*flux_bnd(j,k,4,ke) &
+            + Lift_mat(i,j,k,5)*flux_bnd(i,j,5,ke) &
+            + Lift_mat(i,j,k,6)*flux_bnd(i,j,6,ke)
+
+        dqdt(i,j,k,ke) = -( &
+             Escale(i,j,k,ke,1)*DxFlux &
+           + Escale(i,j,k,ke,2)*DyFlux &
+           + Escale(i,j,k,ke,3)*DzFlux &
+           + LiftBndFlux )
+      end do
+    end if
+    return
+  end subroutine cal_dqdt_tensorcore_kernel
 end module mod_advect3d_eq_cuda
