@@ -25,6 +25,9 @@ module mod_advect3d_eq
   integer, parameter :: TEND_KERNEL_TYPEID_CPU  = 1
   !> ID of the CUDA Fortran kernels (mod_advect3d_eq_cuda.cuf)
   integer, parameter :: TEND_KERNEL_TYPEID_CUDA = 2
+  !> ID of the CUDA Fortran kernels with the odd-even decomposition in cal_dqdt
+  !! (3 is the fused kernel of the branch gpu/fuse)
+  integer, parameter :: TEND_KERNEL_TYPEID_ODDEVEN = 4
 
   !- Comparison of the CUDA kernels with the host kernels (TendencyKernel_Check)
   logical :: tend_kernel_check = .false.
@@ -68,8 +71,10 @@ contains
     select case( trim(tend_kernel_type) )
     case ("CPU")
       tend_kernel_typeid = TEND_KERNEL_TYPEID_CPU
-    case ("CUDA")
+    case ("CUDA", "ODDEVEN")
       tend_kernel_typeid = TEND_KERNEL_TYPEID_CUDA
+      if ( trim(tend_kernel_type) == "ODDEVEN" ) tend_kernel_typeid = TEND_KERNEL_TYPEID_ODDEVEN
+
       call advect3d_eq_cuda_setup( &
         u, v, w,                                 & ! (in)
         D1D, D1D_tr, Lift_mat,                   & ! (in)
@@ -117,7 +122,7 @@ contains
     VMapM, VMapP, normal_fn, Escale, Fscale, & ! (in)
     Nq, Np, NfpTot, Ne, NeA )                  ! (in)
     use mod_advect3d_eq_cuda, only: &
-      cal_elembnd_flux_cuda, cal_dqdt_cuda
+      cal_elembnd_flux_cuda, cal_dqdt_cuda, cal_dqdt_oddeven_cuda
      implicit none
     integer, intent(in) :: Nq
     integer, intent(in) :: Np
@@ -141,7 +146,15 @@ contains
 
     !------------------------------------------------------------
 
-    if ( tend_kernel_typeid == TEND_KERNEL_TYPEID_CUDA ) then
+    if ( tend_kernel_typeid == TEND_KERNEL_TYPEID_ODDEVEN ) then
+      call Timer_start(timer_ebnd_flux)
+      call cal_elembnd_flux_cuda()
+      call Timer_stop(timer_ebnd_flux)
+
+      call Timer_start(timer_dqdt)
+      call cal_dqdt_oddeven_cuda()
+      call Timer_stop(timer_dqdt)
+    else if ( tend_kernel_typeid == TEND_KERNEL_TYPEID_CUDA ) then
       call Timer_start(timer_ebnd_flux)
       call cal_elembnd_flux_cuda()
       call Timer_stop(timer_ebnd_flux)
@@ -149,14 +162,6 @@ contains
       call Timer_start(timer_dqdt)
       call cal_dqdt_cuda()
       call Timer_stop(timer_dqdt)
-
-      if ( tend_kernel_check ) then
-        call check_cuda_kernels(                   &
-          q, u, v, w,                              & ! (in)
-          D1D, D1D_tr, Lift_mat,                   & ! (in)
-          VMapM, VMapP, normal_fn, Escale, Fscale, & ! (in)
-          Nq, Np, NfpTot, Ne, NeA )                  ! (in)
-      end if
     else
       call Timer_start(timer_ebnd_flux)
       call cal_elembnd_flux( ebnd_flux,   & ! (out)
@@ -171,6 +176,14 @@ contains
          D1D, D1D_tr, Lift_mat,          & ! (in)
          Escale, Nq, Np, NfpTot, Ne, NeA ) ! (in)
       call Timer_stop(timer_dqdt)
+    end if
+
+    if ( tend_kernel_check ) then
+      call check_cuda_kernels(                   &
+        q, u, v, w,                              & ! (in)
+        D1D, D1D_tr, Lift_mat,                   & ! (in)
+        VMapM, VMapP, normal_fn, Escale, Fscale, & ! (in)
+        Nq, Np, NfpTot, Ne, NeA )                  ! (in)
     end if
 
      return

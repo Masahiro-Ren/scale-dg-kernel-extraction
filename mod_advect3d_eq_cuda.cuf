@@ -12,9 +12,17 @@
 !!      VMapM/VMapP indirect addressing, same sum-factorized differentiation,
 !!      and the arithmetic is left to the compiler as in the CPU code.
 !!
+!!        cal_dqdt_oddeven_kernel : cal_dqdt_kernel with the odd-even
+!!                                  decomposition of the three 1D derivatives.
+!!                                  D1D is skew-centrosymmetric, so the
+!!                                  derivative of a line of Nq values costs
+!!                                  about Nq*Nq/2 multiplications instead of
+!!                                  Nq*Nq.
+!!
 !!      advect3d_eq_cal_tend calls them through cal_elembnd_flux_cuda and
-!!      cal_dqdt_cuda.  The device arrays are module variables of this file,
-!!      because mod_advect3d_eq.f90 must also compile without CUDA Fortran.
+!!      cal_dqdt_cuda or cal_dqdt_oddeven_cuda.  The device arrays are module
+!!      variables of this file, because mod_advect3d_eq.f90 must also compile
+!!      without CUDA Fortran.
 !!
 !!      The velocity (u, v, w) is constant in time and is copied to the device
 !!      once at setup, together with the mesh data.  The time loop (RK update,
@@ -34,6 +42,7 @@ module mod_advect3d_eq_cuda
   public :: advect3d_eq_cuda_setup
   public :: cal_elembnd_flux_cuda
   public :: cal_dqdt_cuda
+  public :: cal_dqdt_oddeven_cuda
   public :: copy_q_to_device
   public :: copy_dqdt_to_host
   public :: copy_ebnd_flux_to_host
@@ -56,6 +65,7 @@ module mod_advect3d_eq_cuda
   !- Velocity, mesh and reference-element data (copied once at setup)
   real(RP), device, allocatable :: u_d(:,:), v_d(:,:), w_d(:,:)           ! (Np,NeA)
   real(RP), device, allocatable :: D1D_d(:,:), D1D_tr_d(:,:)              ! (Nq,Nq)
+  real(RP), device, allocatable :: D1D_even_d(:,:), D1D_odd_d(:,:)        ! ((Nq+1)/2,(Nq+1)/2)
   real(RP), device, allocatable :: Lift_mat_d(:,:,:,:)                    ! (Nq,Nq,Nq,6)
   integer,  device, allocatable :: VMapM_d(:,:), VMapP_d(:,:)             ! (NfpTot,Ne)
   real(RP), device, allocatable :: normal_fn_d(:,:,:)                     ! (NfpTot,Ne,3)
@@ -89,6 +99,8 @@ contains
     real(RP), intent(in) :: Escale(Np,Ne,3)
     real(RP), intent(in) :: Fscale(NfpTot,Ne)
 
+    real(RP) :: D1D_even((Nq+1)/2,(Nq+1)/2)
+    real(RP) :: D1D_odd((Nq+1)/2,(Nq+1)/2)
     integer :: istat
     !------------------------------------------------------------------------------
 
@@ -113,6 +125,13 @@ contains
     Escale_d   = Escale
     Fscale_d   = Fscale
 
+    !- Operators of the odd-even decomposition
+    call oddeven_operators( D1D_even, D1D_odd, & ! (out)
+      D1D, Nq )                                  ! (in)
+    allocate( D1D_even_d((Nq+1)/2,(Nq+1)/2), D1D_odd_d((Nq+1)/2,(Nq+1)/2) )
+    D1D_even_d = D1D_even
+    D1D_odd_d  = D1D_odd
+
     !- Launch configuration of the dqdt kernel.
     !  The kernel keeps flux_x, flux_y, flux_z of each element in shared memory.
     dqdt_epb = max( 1, DQDT_BLOCK_SIZE_TARGET / (Nq*Nq) )
@@ -120,6 +139,12 @@ contains
 
     ! More than 48 KiB of shared memory per block (p >= 12) needs an explicit opt-in
     istat = cudaFuncSetAttribute( cal_dqdt_kernel, &
+      cudaFuncAttributeMaxDynamicSharedMemorySize, dqdt_smem_bytes )
+    call check_cuda( istat, "cudaFuncSetAttribute" )
+
+    ! The odd-even kernel has the launch configuration of the dqdt kernel:
+    ! same thread block, same amount of shared memory (flux_x, flux_y and a work line per thread).
+    istat = cudaFuncSetAttribute( cal_dqdt_oddeven_kernel, &
       cudaFuncAttributeMaxDynamicSharedMemorySize, dqdt_smem_bytes )
     call check_cuda( istat, "cudaFuncSetAttribute" )
 
@@ -176,6 +201,25 @@ contains
     return
   end subroutine cal_dqdt_cuda
 
+  !> Calculate the volume derivative with the odd-even decomposition and apply
+  !! surface lifting on the device (q_d, ebnd_flux_d -> dqdt_d)
+  subroutine cal_dqdt_oddeven_cuda()
+    implicit none
+    type(dim3) :: grid, tblock
+    !------------------------------------------------------------------------------
+    grid   = dim3( (Ne_ + dqdt_epb - 1) / dqdt_epb, 1, 1 )
+    tblock = dim3( Nq_, Nq_, dqdt_epb )
+
+    call cal_dqdt_oddeven_kernel<<< grid, tblock, dqdt_smem_bytes >>>( &
+      dqdt_d,                                     & ! (out)
+      q_d, u_d, v_d, w_d, ebnd_flux_d,            & ! (in)
+      D1D_even_d, D1D_odd_d, Lift_mat_d, Escale_d,& ! (in)
+      Nq_, Ne_, dqdt_epb )                          ! (in)
+
+    call check_cuda( cudaDeviceSynchronize(), "cal_dqdt_oddeven_kernel" )
+    return
+  end subroutine cal_dqdt_oddeven_cuda
+
   !> Copy dqdt from the device to the host
   subroutine copy_dqdt_to_host( dqdt )
     implicit none
@@ -210,6 +254,59 @@ contains
     end if
     return
   end subroutine check_cuda
+
+  !> Operators of the odd-even decomposition of D1D.
+  !!
+  !! D1D is skew-centrosymmetric: D1D(Nq+1-n,Nq+1-l) = -D1D(n,l). With the mirror
+  !! index l' = Nq+1-l, Nh = Nq/2 mirror pairs and, for odd Nq, the middle index
+  !! m = Nh+1, the derivative g of a line f is
+  !!
+  !!   e(l) = f(l) + f(l'),  o(l) = f(l) - f(l')                     l = 1..Nh
+  !!   ge(n) = sum_l D1D_even(l,n) * e(l)  [ + D1D_even(m,n) * f(m) ]
+  !!   go(n) = sum_l D1D_odd(l,n) * o(l)
+  !!   g(n) = go(n) + ge(n),  g(n') = go(n) - ge(n)                  n = 1..Nh
+  !!   g(m) = sum_l D1D_odd(l,m) * o(l)                              odd Nq
+  !!
+  !! with D1D_even(l,n) = ( D1D(n,l) + D1D(n,l') ) / 2, D1D_even(m,n) = D1D(n,m)
+  !! and  D1D_odd(l,n)  = ( D1D(n,l) - D1D(n,l') ) / 2.
+  !! Each entry is the mean of the two entries of D1D that the symmetry relates,
+  !! because the operator data fulfil the symmetry only to rounding.
+  subroutine oddeven_operators( D1D_even, D1D_odd, & ! (out)
+    D1D, Nq )                                        ! (in)
+    implicit none
+    integer, intent(in) :: Nq
+    real(RP), intent(out) :: D1D_even((Nq+1)/2,(Nq+1)/2)
+    real(RP), intent(out) :: D1D_odd((Nq+1)/2,(Nq+1)/2)
+    real(RP), intent(in) :: D1D(Nq,Nq)
+
+    integer :: n, l, nm, lm
+    integer :: Nh, m
+    !------------------------------------------------------------------------------
+    Nh = Nq / 2
+    m  = Nh + 1
+
+    D1D_even(:,:) = 0.0_RP
+    D1D_odd (:,:) = 0.0_RP
+
+    do n = 1, Nh
+      nm = Nq + 1 - n
+      do l = 1, Nh
+        lm = Nq + 1 - l
+        D1D_even(l,n) = 0.25_RP * ( D1D(n,l) + D1D(n,lm) - D1D(nm,lm) - D1D(nm,l) )
+        D1D_odd (l,n) = 0.25_RP * ( D1D(n,l) - D1D(n,lm) - D1D(nm,lm) + D1D(nm,l) )
+      end do
+    end do
+
+    if ( 2 * Nh /= Nq ) then
+      do n = 1, Nh
+        D1D_even(m,n) = 0.5_RP * ( D1D(n,m) - D1D(Nq+1-n,m) )
+      end do
+      do l = 1, Nh
+        D1D_odd(l,m) = 0.5_RP * ( D1D(m,l) - D1D(m,Nq+1-l) )
+      end do
+    end if
+    return
+  end subroutine oddeven_operators
 
   !> Element boundary flux. One thread per face node, n = fp + (ke-1)*NfpTot.
   attributes(global) subroutine cal_elembnd_flux_kernel( flux, & ! (out)
@@ -343,4 +440,224 @@ contains
     end if
     return
   end subroutine cal_dqdt_kernel
+
+  !> Volume derivative with the odd-even decomposition + surface lifting.
+  !!
+  !! Same thread block and same shared memory as cal_dqdt_kernel: (Nq, Nq, epb)
+  !! threads, three arrays of Np values per element. The odd-even decomposition
+  !! saves work only if one thread calculates the derivative of a whole line
+  !! (the mirror nodes n and Nq+1-n share the sums ge and go), so each thread
+  !! (a,b,s) owns one line per direction of the s-th element of the block:
+  !!
+  !!   x-line (1:Nq,a,b),  y-line (a,1:Nq,b),  z-line (a,b,1:Nq)
+  !!
+  !!   1. Thread (a,b) calculates flux_x, flux_y at its nodes (a,b,1:Nq).
+  !!   2. It differentiates its x-line of flux_x and its y-line of flux_y. The
+  !!      derivative replaces the flux in shared memory: a thread reads its whole
+  !!      line before it writes, and no other thread uses that line in this step.
+  !!   3. It calculates flux_z on its z-line, differentiates it, and finishes the
+  !!      nodes (a,b,1:Nq) as cal_dqdt_kernel does (Escale, lifting).
+  !!
+  !! eo is a work line per thread: the even part e of the line in 1..Nh, the odd
+  !! part o at the mirror positions, the middle value (odd Nq) in between. The
+  !! thread index comes first, so the threads of a warp access neighbouring
+  !! addresses in the inner loops.
+  attributes(global) subroutine cal_dqdt_oddeven_kernel( dqdt, & ! (out)
+    q, u, v, w, flux_bnd,                  & ! (in)
+    D1D_even, D1D_odd, Lift_mat, Escale,   & ! (in)
+    Nq, Ne, epb                            ) ! (in)
+    implicit none
+    integer, value :: Nq
+    integer, value :: Ne
+    integer, value :: epb
+    real(RP), device :: dqdt(Nq,Nq,Nq,Ne)
+    real(RP), device, intent(in) :: q(Nq,Nq,Nq,*)
+    real(RP), device, intent(in) :: u(Nq,Nq,Nq,*)
+    real(RP), device, intent(in) :: v(Nq,Nq,Nq,*)
+    real(RP), device, intent(in) :: w(Nq,Nq,Nq,*)
+    real(RP), device, intent(in) :: flux_bnd(Nq,Nq,6,Ne)
+    real(RP), device, intent(in) :: D1D_even((Nq+1)/2,(Nq+1)/2)
+    real(RP), device, intent(in) :: D1D_odd((Nq+1)/2,(Nq+1)/2)
+    real(RP), device, intent(in) :: Lift_mat(Nq,Nq,Nq,6)
+    real(RP), device, intent(in) :: Escale(Nq,Nq,Nq,Ne,3)
+
+    real(RP), shared :: flux_x(Nq,Nq,Nq,epb) ! flux_x, after step 2 its x derivative
+    real(RP), shared :: flux_y(Nq,Nq,Nq,epb) ! flux_y, after step 2 its y derivative
+    real(RP), shared :: eo(Nq,Nq,epb,Nq)
+
+    integer :: a, b, s
+    integer :: k, l, n, km, lm, nm
+    integer :: ke
+    integer :: Nh, m
+    logical :: has_mid
+    real(RP) :: f1, f2
+    real(RP) :: ge, go
+    real(RP) :: DzFlux
+    real(RP) :: LiftBndFlux
+    !------------------------------------------------------------
+
+    a = threadidx%x
+    b = threadidx%y
+    s = threadidx%z
+    ke = (blockidx%x - 1) * epb + s
+
+    Nh = Nq / 2
+    m  = Nh + 1
+    has_mid = ( 2 * Nh /= Nq )
+
+    !- 1. Volume flux in x and y at the nodes (a,b,1:Nq)
+    if ( ke <= Ne ) then
+      do k = 1, Nq
+        flux_x(a,b,k,s) = q(a,b,k,ke) * u(a,b,k,ke)
+        flux_y(a,b,k,s) = q(a,b,k,ke) * v(a,b,k,ke)
+      end do
+    end if
+
+    call syncthreads()
+
+    !- 2. tensorprod_divlike_dirXYZ: x derivative on the x-line (1:Nq,a,b),
+    !     y derivative on the y-line (a,1:Nq,b)
+    if ( ke <= Ne ) then
+      do l = 1, Nh
+        lm = Nq + 1 - l
+        f1 = flux_x(l ,a,b,s)
+        f2 = flux_x(lm,a,b,s)
+        eo(a,b,s,l ) = f1 + f2
+        eo(a,b,s,lm) = f1 - f2
+      end do
+      if ( has_mid ) eo(a,b,s,m) = flux_x(m,a,b,s)
+
+      do n = 1, Nh
+        nm = Nq + 1 - n
+        ge = D1D_even(1,n) * eo(a,b,s,1 )
+        go = D1D_odd (1,n) * eo(a,b,s,Nq)
+        do l = 2, Nh
+          ge = ge + D1D_even(l,n) * eo(a,b,s,l)
+          go = go + D1D_odd (l,n) * eo(a,b,s,Nq+1-l)
+        end do
+        if ( has_mid ) ge = ge + D1D_even(m,n) * eo(a,b,s,m)
+
+        flux_x(n ,a,b,s) = go + ge
+        flux_x(nm,a,b,s) = go - ge
+      end do
+      if ( has_mid ) then
+        go = D1D_odd(1,m) * eo(a,b,s,Nq)
+        do l = 2, Nh
+          go = go + D1D_odd(l,m) * eo(a,b,s,Nq+1-l)
+        end do
+        flux_x(m,a,b,s) = go
+      end if
+
+      do l = 1, Nh
+        lm = Nq + 1 - l
+        f1 = flux_y(a,l ,b,s)
+        f2 = flux_y(a,lm,b,s)
+        eo(a,b,s,l ) = f1 + f2
+        eo(a,b,s,lm) = f1 - f2
+      end do
+      if ( has_mid ) eo(a,b,s,m) = flux_y(a,m,b,s)
+
+      do n = 1, Nh
+        nm = Nq + 1 - n
+        ge = D1D_even(1,n) * eo(a,b,s,1 )
+        go = D1D_odd (1,n) * eo(a,b,s,Nq)
+        do l = 2, Nh
+          ge = ge + D1D_even(l,n) * eo(a,b,s,l)
+          go = go + D1D_odd (l,n) * eo(a,b,s,Nq+1-l)
+        end do
+        if ( has_mid ) ge = ge + D1D_even(m,n) * eo(a,b,s,m)
+
+        flux_y(a,n ,b,s) = go + ge
+        flux_y(a,nm,b,s) = go - ge
+      end do
+      if ( has_mid ) then
+        go = D1D_odd(1,m) * eo(a,b,s,Nq)
+        do l = 2, Nh
+          go = go + D1D_odd(l,m) * eo(a,b,s,Nq+1-l)
+        end do
+        flux_y(a,m,b,s) = go
+      end if
+    end if
+
+    call syncthreads()
+
+    !- 3. z derivative on the z-line (a,b,1:Nq), then Escale and lifting at its nodes
+    if ( ke <= Ne ) then
+      do l = 1, Nh
+        lm = Nq + 1 - l
+        f1 = q(a,b,l ,ke) * w(a,b,l ,ke)
+        f2 = q(a,b,lm,ke) * w(a,b,lm,ke)
+        eo(a,b,s,l ) = f1 + f2
+        eo(a,b,s,lm) = f1 - f2
+      end do
+      if ( has_mid ) eo(a,b,s,m) = q(a,b,m,ke) * w(a,b,m,ke)
+
+      do n = 1, Nh
+        ge = D1D_even(1,n) * eo(a,b,s,1 )
+        go = D1D_odd (1,n) * eo(a,b,s,Nq)
+        do l = 2, Nh
+          ge = ge + D1D_even(l,n) * eo(a,b,s,l)
+          go = go + D1D_odd (l,n) * eo(a,b,s,Nq+1-l)
+        end do
+        if ( has_mid ) ge = ge + D1D_even(m,n) * eo(a,b,s,m)
+
+        k = n
+        DzFlux = go + ge
+
+        !- tensorprod_Lift_hexahedral
+        LiftBndFlux = &
+              Lift_mat(a,b,k,1)*flux_bnd(a,k,1,ke) &
+            + Lift_mat(a,b,k,2)*flux_bnd(b,k,2,ke) &
+            + Lift_mat(a,b,k,3)*flux_bnd(a,k,3,ke) &
+            + Lift_mat(a,b,k,4)*flux_bnd(b,k,4,ke) &
+            + Lift_mat(a,b,k,5)*flux_bnd(a,b,5,ke) &
+            + Lift_mat(a,b,k,6)*flux_bnd(a,b,6,ke)
+
+        dqdt(a,b,k,ke) = -( &
+             Escale(a,b,k,ke,1)*flux_x(a,b,k,s) &
+           + Escale(a,b,k,ke,2)*flux_y(a,b,k,s) &
+           + Escale(a,b,k,ke,3)*DzFlux          &
+           + LiftBndFlux )
+
+        km = Nq + 1 - n
+        DzFlux = go - ge
+
+        LiftBndFlux = &
+              Lift_mat(a,b,km,1)*flux_bnd(a,km,1,ke) &
+            + Lift_mat(a,b,km,2)*flux_bnd(b,km,2,ke) &
+            + Lift_mat(a,b,km,3)*flux_bnd(a,km,3,ke) &
+            + Lift_mat(a,b,km,4)*flux_bnd(b,km,4,ke) &
+            + Lift_mat(a,b,km,5)*flux_bnd(a,b,5,ke)  &
+            + Lift_mat(a,b,km,6)*flux_bnd(a,b,6,ke)
+
+        dqdt(a,b,km,ke) = -( &
+             Escale(a,b,km,ke,1)*flux_x(a,b,km,s) &
+           + Escale(a,b,km,ke,2)*flux_y(a,b,km,s) &
+           + Escale(a,b,km,ke,3)*DzFlux           &
+           + LiftBndFlux )
+      end do
+
+      if ( has_mid ) then
+        DzFlux = D1D_odd(1,m) * eo(a,b,s,Nq)
+        do l = 2, Nh
+          DzFlux = DzFlux + D1D_odd(l,m) * eo(a,b,s,Nq+1-l)
+        end do
+
+        LiftBndFlux = &
+              Lift_mat(a,b,m,1)*flux_bnd(a,m,1,ke) &
+            + Lift_mat(a,b,m,2)*flux_bnd(b,m,2,ke) &
+            + Lift_mat(a,b,m,3)*flux_bnd(a,m,3,ke) &
+            + Lift_mat(a,b,m,4)*flux_bnd(b,m,4,ke) &
+            + Lift_mat(a,b,m,5)*flux_bnd(a,b,5,ke) &
+            + Lift_mat(a,b,m,6)*flux_bnd(a,b,6,ke)
+
+        dqdt(a,b,m,ke) = -( &
+             Escale(a,b,m,ke,1)*flux_x(a,b,m,s) &
+           + Escale(a,b,m,ke,2)*flux_y(a,b,m,s) &
+           + Escale(a,b,m,ke,3)*DzFlux          &
+           + LiftBndFlux )
+      end if
+    end if
+    return
+  end subroutine cal_dqdt_oddeven_kernel
 end module mod_advect3d_eq_cuda

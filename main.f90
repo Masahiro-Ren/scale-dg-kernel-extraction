@@ -42,7 +42,7 @@ program main
 
   integer :: kelem
 
-  logical :: use_cuda_kernels = .false. !< TendencyKernel_Type = "CUDA"
+  logical :: use_cuda_kernels = .false. !< TendencyKernel_Type = "CUDA" or "ODDEVEN"
 
   type(Timer) :: timer_main
   type(Timer) :: timer_cal_tend
@@ -119,7 +119,7 @@ contains
     real(RP) :: vel_y = 1.0_RP
     real(RP) :: vel_z = 1.0_RP
     character(len=8) :: DGOptrKernel_OptType = "OPT1" ! GENERAL or OPT1
-    character(len=8) :: TendencyKernel_Type = "CPU"   ! CPU or CUDA
+    character(len=8) :: TendencyKernel_Type = "CPU"   ! CPU, CUDA or ODDEVEN
     logical :: TendencyKernel_Check = .false.         ! Compare the CUDA kernels with the host kernels
 
     namelist /PARAM_ADVECT3D/ &
@@ -184,7 +184,7 @@ contains
 
     !- Initialize a advection equation module
     !  (after the velocity is set: the CUDA kernels copy u, v, w to the device here, once)
-    use_cuda_kernels = ( trim(TendencyKernel_Type) == "CUDA" )
+    use_cuda_kernels = ( trim(TendencyKernel_Type) == "CUDA" .or. trim(TendencyKernel_Type) == "ODDEVEN" )
     call setup_advect3d_eq_setup( TendencyKernel_Type, TendencyKernel_Check, & ! (in)
       u, v, w,                                 & ! (in)
       D1D, D1D_tr, Lift_mat,                   & ! (in)
