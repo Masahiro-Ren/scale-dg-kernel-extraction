@@ -35,9 +35,19 @@
 !!                                  tensor cores (module wmma, shape m8n8k4).
 !!                                  The flux kernel stays as it is.
 !!
+!!      The tensor-core products also exist together with the two other methods:
+!!
+!!        cal_tend_fused_tensorcore_kernel   : cal_tend_fused_kernel with the
+!!                                  derivatives on the tensor cores.
+!!        cal_dqdt_oddeven_tensorcore_kernel : cal_dqdt_tensorcore_kernel with
+!!                                  the odd-even decomposition: the products
+!!                                  use the two half-size operators.
+!!        cal_tend_fused_oddeven_tensorcore_kernel : all three together.
+!!
 !!      advect3d_eq_cal_tend calls them through cal_elembnd_flux_cuda and
-!!      cal_dqdt_cuda, cal_dqdt_oddeven_cuda or cal_dqdt_tensorcore_cuda, or
-!!      through cal_tend_fused_cuda or cal_tend_fused_oddeven_cuda.  The device
+!!      cal_dqdt_cuda, cal_dqdt_oddeven_cuda, cal_dqdt_tensorcore_cuda or
+!!      cal_dqdt_oddeven_tensorcore_cuda, or through one of the four wrappers
+!!      cal_tend_fused_*_cuda.  The device
 !!      arrays are module variables of this file, because mod_advect3d_eq.f90
 !!      must also compile without CUDA Fortran.
 !!
@@ -59,12 +69,16 @@ module mod_advect3d_eq_cuda
   public :: advect3d_eq_cuda_setup
   public :: advect3d_eq_cuda_fused_available
   public :: advect3d_eq_cuda_tensorcore_available
+  public :: advect3d_eq_cuda_kernel_available
   public :: cal_elembnd_flux_cuda
   public :: cal_dqdt_cuda
   public :: cal_dqdt_oddeven_cuda
   public :: cal_dqdt_tensorcore_cuda
+  public :: cal_dqdt_oddeven_tensorcore_cuda
   public :: cal_tend_fused_cuda
   public :: cal_tend_fused_oddeven_cuda
+  public :: cal_tend_fused_tensorcore_cuda
+  public :: cal_tend_fused_oddeven_tensorcore_cuda
   public :: copy_q_to_device
   public :: copy_dqdt_to_host
   public :: copy_ebnd_flux_to_host
@@ -90,6 +104,14 @@ module mod_advect3d_eq_cuda
   integer :: tc_smem_bytes !< Shared memory per thread block
   logical :: tensorcore_available = .false. !< The device grants tc_smem_bytes per thread block
 
+  !- The three other tensor-core kernels: thread block and matrix sizes of the tensor-core dqdt kernel
+  integer :: tc_oe_smem_bytes       !< Shared memory per thread block, odd-even tensor-core dqdt kernel
+  integer :: tc_fused_smem_bytes    !< Shared memory per thread block, fused tensor-core kernel
+  integer :: tc_fused_oe_smem_bytes !< Shared memory per thread block, fused odd-even tensor-core kernel
+  logical :: tc_oe_available       = .false. !< The device grants tc_oe_smem_bytes per thread block
+  logical :: tc_fused_available    = .false. !< The device grants tc_fused_smem_bytes per thread block
+  logical :: tc_fused_oe_available = .false. !< The device grants tc_fused_oe_smem_bytes per thread block
+
   !- Fields that change in time: q comes from the host and dqdt goes back at every RK stage
   real(RP), device, allocatable :: q_d(:,:)                               ! (Np,NeA)
   real(RP), device, allocatable :: ebnd_flux_d(:,:)                       ! (NfpTot,Ne)
@@ -100,6 +122,7 @@ module mod_advect3d_eq_cuda
   real(RP), device, allocatable :: D1D_d(:,:), D1D_tr_d(:,:)              ! (Nq,Nq)
   real(RP), device, allocatable :: D1D_even_d(:,:), D1D_odd_d(:,:)        ! ((Nq+1)/2,(Nq+1)/2)
   real(RP), device, allocatable :: D1D_pad_d(:,:)                         ! (tc_nrow,tc_ninner), D1D padded with zeros
+  real(RP), device, allocatable :: D1D_eo_pad_d(:,:)                      ! (tc_nrow,tc_nrow), odd-even operators padded with zeros
   real(RP), device, allocatable :: Lift_mat_d(:,:,:,:)                    ! (Nq,Nq,Nq,6)
   integer,  device, allocatable :: VMapM_d(:,:), VMapP_d(:,:)             ! (NfpTot,Ne)
   real(RP), device, allocatable :: normal_fn_d(:,:,:)                     ! (NfpTot,Ne,3)
@@ -136,7 +159,9 @@ contains
     real(RP) :: D1D_even((Nq+1)/2,(Nq+1)/2)
     real(RP) :: D1D_odd((Nq+1)/2,(Nq+1)/2)
     real(RP), allocatable :: D1D_pad(:,:)
+    real(RP), allocatable :: D1D_eo_pad(:,:)
     integer :: istat
+    integer :: n, l, Nhalf
     !------------------------------------------------------------------------------
 
     Nq_ = Nq; Np_ = Np; NfpTot_ = NfpTot; Ne_ = Ne; NeA_ = NeA
@@ -237,7 +262,67 @@ contains
       write(*,'(A,I0,A)') "CUDA tensor-core dqdt kernel: not available, it needs ", &
         tc_smem_bytes, " B shared memory/block from the GPU"
     end if
+
+    !- The three other tensor-core kernels. Thread block and matrix sizes are those above.
+    !
+    !  Operator of the odd-even products (see cal_dqdt_oddeven_tensorcore_kernel): the two
+    !  half-size operators as the two diagonal blocks of a tc_nrow x tc_nrow matrix, each
+    !  padded with zeros to tc_nrow/2. Rows are the output index n, columns the input index l.
+    Nhalf = tc_nrow / 2
+    allocate( D1D_eo_pad(tc_nrow,tc_nrow), D1D_eo_pad_d(tc_nrow,tc_nrow) )
+    D1D_eo_pad(:,:) = 0.0_RP
+    do l = 1, (Nq+1)/2
+      do n = 1, (Nq+1)/2
+        D1D_eo_pad(n,l)             = D1D_even(l,n)
+        D1D_eo_pad(Nhalf+n,Nhalf+l) = D1D_odd (l,n)
+      end do
+    end do
+    D1D_eo_pad_d = D1D_eo_pad
+
+    !  Shared memory.
+    !    odd-even:       three matrices and the operator (tc_nrow x tc_nrow)
+    !    fused:          two matrices (the third direction uses the second matrix again),
+    !                    D1D, the boundary flux of the x and y faces
+    !    fused odd-even: two matrices, the operator, the boundary flux of the x and y faces
+    tc_oe_smem_bytes       = ( 3 * tc_nrow * tc_ncol + tc_nrow * tc_nrow ) * 8
+    tc_fused_smem_bytes    = ( 2 * tc_nrow * tc_ncol + tc_nrow * tc_ninner + 4 * Nq * Nq * dqdt_epb ) * 8
+    tc_fused_oe_smem_bytes = ( 2 * tc_nrow * tc_ncol + tc_nrow * tc_nrow   + 4 * Nq * Nq * dqdt_epb ) * 8
+
+    istat = cudaFuncSetAttribute( cal_dqdt_oddeven_tensorcore_kernel, &
+      cudaFuncAttributeMaxDynamicSharedMemorySize, tc_oe_smem_bytes )
+    tc_oe_available = ( istat == cudaSuccess )
+    istat = cudaFuncSetAttribute( cal_tend_fused_tensorcore_kernel, &
+      cudaFuncAttributeMaxDynamicSharedMemorySize, tc_fused_smem_bytes )
+    tc_fused_available = ( istat == cudaSuccess )
+    istat = cudaFuncSetAttribute( cal_tend_fused_oddeven_tensorcore_kernel, &
+      cudaFuncAttributeMaxDynamicSharedMemorySize, tc_fused_oe_smem_bytes )
+    tc_fused_oe_available = ( istat == cudaSuccess .and. Nq <= FUSED_NQ_MAX )
+
+    call report_tensorcore_kernel( "CUDA odd-even tensor-core dqdt kernel: ", tc_oe_available, &
+      tc_oe_smem_bytes, 3 * (tc_ncol/8) * (tc_nrow/4) )
+    call report_tensorcore_kernel( "CUDA fused tensor-core kernel: ", tc_fused_available, &
+      tc_fused_smem_bytes, 3 * (tc_ncol/8) * (tc_nrow/8) * (tc_ninner/4) )
+    call report_tensorcore_kernel( "CUDA fused odd-even tensor-core kernel: ", tc_fused_oe_available, &
+      tc_fused_oe_smem_bytes, 3 * (tc_ncol/8) * (tc_nrow/4) )
     return
+  contains
+    subroutine report_tensorcore_kernel( title, available, smem_bytes, nproduct )
+      implicit none
+      character(len=*), intent(in) :: title
+      logical, intent(in) :: available
+      integer, intent(in) :: smem_bytes
+      integer, intent(in) :: nproduct
+      !----------------------------------------------------------------------------
+      if ( available ) then
+        write(*,'(A,I0,A,I0,A,I0,A,I0,A)') title, tc_nthreads, " threads/block, ", &
+          dqdt_epb, " element(s)/block, ", smem_bytes, " B shared memory/block, ", &
+          nproduct, " tensor-core products/block"
+      else
+        write(*,'(2A,I0,A)') title, "not available, it needs ", &
+          smem_bytes, " B shared memory/block from the GPU"
+      end if
+      return
+    end subroutine report_tensorcore_kernel
   end subroutine advect3d_eq_cuda_setup
 
   !> Whether the fused kernels can run with this polynomial order on this GPU
@@ -257,6 +342,32 @@ contains
     available = tensorcore_available
     return
   end function advect3d_eq_cuda_tensorcore_available
+
+  !> Whether the kernels of a TendencyKernel_Type can run with this polynomial order
+  !! on this GPU (the GPU must grant the shared memory per thread block)
+  function advect3d_eq_cuda_kernel_available( kernel_type ) result( available )
+    implicit none
+    character(len=*), intent(in) :: kernel_type
+    logical :: available
+    !------------------------------------------------------------------------------
+    select case( trim(kernel_type) )
+    case ("CUDA", "ODDEVEN")
+      available = .true.
+    case ("FUSED", "FUSED_ODDEVEN")
+      available = fused_available
+    case ("TENSORCORE")
+      available = tensorcore_available
+    case ("ODDEVEN_TENSORCORE")
+      available = tc_oe_available
+    case ("FUSED_TENSORCORE")
+      available = tc_fused_available
+    case ("FUSED_ODDEVEN_TENSORCORE")
+      available = tc_fused_oe_available
+    case default
+      available = .false.
+    end select
+    return
+  end function advect3d_eq_cuda_kernel_available
 
   !> Copy q from the host to the device. The halo part of the array is included
   !! because VMapP points into it for the faces on the domain boundary.
@@ -389,6 +500,76 @@ contains
     call check_cuda( cudaDeviceSynchronize(), "cal_tend_fused_oddeven_kernel" )
     return
   end subroutine cal_tend_fused_oddeven_cuda
+
+  !> Calculate the volume derivative with the odd-even decomposition on the FP64
+  !! tensor cores and apply surface lifting on the device (q_d, ebnd_flux_d -> dqdt_d)
+  subroutine cal_dqdt_oddeven_tensorcore_cuda()
+    implicit none
+    type(dim3) :: grid, tblock
+    !------------------------------------------------------------------------------
+    grid   = dim3( (Ne_ + dqdt_epb - 1) / dqdt_epb, 1, 1 )
+    tblock = dim3( tc_nthreads, 1, 1 )
+
+    call cal_dqdt_oddeven_tensorcore_kernel<<< grid, tblock, tc_oe_smem_bytes >>>( &
+      dqdt_d,                                   & ! (out)
+      q_d, u_d, v_d, w_d, ebnd_flux_d,          & ! (in)
+      D1D_eo_pad_d, Lift_mat_d, Escale_d,       & ! (in)
+      Nq_, Ne_, dqdt_epb,                       & ! (in)
+      tc_nrow, tc_ncol )                          ! (in)
+
+    call check_cuda( cudaDeviceSynchronize(), "cal_dqdt_oddeven_tensorcore_kernel" )
+    return
+  end subroutine cal_dqdt_oddeven_tensorcore_cuda
+
+  !> Calculate the element boundary flux, the volume derivative on the FP64 tensor
+  !! cores and the surface lifting in one kernel on the device (q_d -> dqdt_d).
+  !! ebnd_flux_d is not used.
+  subroutine cal_tend_fused_tensorcore_cuda()
+    implicit none
+    type(dim3) :: grid, tblock
+    !------------------------------------------------------------------------------
+    grid   = dim3( (Ne_ + dqdt_epb - 1) / dqdt_epb, 1, 1 )
+    tblock = dim3( tc_nthreads, 1, 1 )
+
+    ! q_d, u_d, v_d, w_d are passed twice: the element view for the volume part
+    ! and the node view (halo included) for the gathers through VMapM/VMapP.
+    call cal_tend_fused_tensorcore_kernel<<< grid, tblock, tc_fused_smem_bytes >>>( &
+      dqdt_d,                                   & ! (out)
+      q_d, u_d, v_d, w_d,                       & ! (in)
+      q_d, u_d, v_d, w_d,                       & ! (in)
+      VMapM_d, VMapP_d, normal_fn_d, Fscale_d,  & ! (in)
+      D1D_pad_d, Lift_mat_d, Escale_d,          & ! (in)
+      Nq_, Ne_, dqdt_epb,                       & ! (in)
+      tc_nrow, tc_ninner, tc_ncol )               ! (in)
+
+    call check_cuda( cudaDeviceSynchronize(), "cal_tend_fused_tensorcore_kernel" )
+    return
+  end subroutine cal_tend_fused_tensorcore_cuda
+
+  !> Calculate the element boundary flux, the volume derivative with the odd-even
+  !! decomposition on the FP64 tensor cores and the surface lifting in one kernel
+  !! on the device (q_d -> dqdt_d). ebnd_flux_d is not used.
+  subroutine cal_tend_fused_oddeven_tensorcore_cuda()
+    implicit none
+    type(dim3) :: grid, tblock
+    !------------------------------------------------------------------------------
+    grid   = dim3( (Ne_ + dqdt_epb - 1) / dqdt_epb, 1, 1 )
+    tblock = dim3( tc_nthreads, 1, 1 )
+
+    ! q_d, u_d, v_d, w_d are passed twice: the element view for the volume part
+    ! and the node view (halo included) for the gathers through VMapM/VMapP.
+    call cal_tend_fused_oddeven_tensorcore_kernel<<< grid, tblock, tc_fused_oe_smem_bytes >>>( &
+      dqdt_d,                                   & ! (out)
+      q_d, u_d, v_d, w_d,                       & ! (in)
+      q_d, u_d, v_d, w_d,                       & ! (in)
+      VMapM_d, VMapP_d, normal_fn_d, Fscale_d,  & ! (in)
+      D1D_eo_pad_d, Lift_mat_d, Escale_d,       & ! (in)
+      Nq_, Ne_, dqdt_epb,                       & ! (in)
+      tc_nrow, tc_ncol )                          ! (in)
+
+    call check_cuda( cudaDeviceSynchronize(), "cal_tend_fused_oddeven_tensorcore_kernel" )
+    return
+  end subroutine cal_tend_fused_oddeven_tensorcore_cuda
 
   !> Copy dqdt from the device to the host
   subroutine copy_dqdt_to_host( dqdt )
@@ -1430,4 +1611,969 @@ contains
     end if
     return
   end subroutine cal_dqdt_tensorcore_kernel
+
+  !> Element boundary flux + volume derivative on the FP64 tensor cores + surface
+  !! lifting in one kernel.
+  !!
+  !! Thread block and matrices as in cal_dqdt_tensorcore_kernel: a 1D block of whole
+  !! warps, thread t <= Nq*Nq*epb is the thread (i,j,s) and handles the nodes
+  !! (i,j,1:Nq); all lines of a direction are the columns of one matrix and the
+  !! derivative is the product D1D x flux(:,:,dir). As in cal_tend_fused_kernel the
+  !! thread (i,j,s) also calculates the numerical flux at the face node (i,j) of the
+  !! six faces of its element, with the VMapM/VMapP gathers and the arithmetic of
+  !! cal_elembnd_flux_kernel. The boundary flux of the x and y faces is in shared
+  !! memory (flux_bnd), that of the two z faces is thread-private (flux_bnd_z).
+  !!
+  !! Shared memory has room for two matrices, not three, so that the kernel does not
+  !! need more shared memory than cal_dqdt_tensorcore_kernel (the shared memory decides
+  !! the thread blocks per SM at high orders). The z direction uses the second matrix
+  !! again:
+  !!
+  !!   1. Thread (i,j,s) writes flux_x and flux_y at its nodes into the two matrices
+  !!      and calculates the boundary flux at its six face nodes.
+  !!   2. Products for x and y. The derivative replaces the flux.
+  !!   3. Thread (i,j,s) writes Escale(:,1)*DxFlux + Escale(:,2)*DyFlux at its nodes
+  !!      into the first matrix, at the place of DxFlux.
+  !!   4. It writes flux_z of its z-line into the second matrix.
+  !!   5. Products for z.
+  !!   6. It finishes its nodes with Escale(:,3)*DzFlux and the lifting.
+  !!
+  !! Steps 3 and 4 are separated by a barrier: the place of flux_z in the second
+  !! matrix holds DyFlux of a node of another thread.
+  !!
+  !! q, u, v, w (element view) and q_, u_, v_, w_ (node view, halo included)
+  !! are the same device arrays.
+  attributes(global) subroutine cal_tend_fused_tensorcore_kernel( dqdt, & ! (out)
+    q, u, v, w,                      & ! (in)
+    q_, u_, v_, w_,                  & ! (in)
+    VMapM, VMapP, normal_fn, Fscale, & ! (in)
+    D1D_pad, Lift_mat, Escale,       & ! (in)
+    Nq, Ne, epb,                     & ! (in)
+    Nrow, Ninner, Ncol               ) ! (in)
+    use wmma
+    implicit none
+    integer, value :: Nq
+    integer, value :: Ne
+    integer, value :: epb
+    integer, value :: Nrow   ! Nq rounded up to a multiple of 8
+    integer, value :: Ninner ! Nq rounded up to a multiple of 4
+    integer, value :: Ncol   ! Nq*Nq*epb rounded up to a multiple of 8
+    real(RP), device :: dqdt(Nq,Nq,Nq,Ne)
+    real(RP), device, intent(in) :: q(Nq,Nq,Nq,*)
+    real(RP), device, intent(in) :: u(Nq,Nq,Nq,*)
+    real(RP), device, intent(in) :: v(Nq,Nq,Nq,*)
+    real(RP), device, intent(in) :: w(Nq,Nq,Nq,*)
+    real(RP), device, intent(in) :: q_(*)
+    real(RP), device, intent(in) :: u_(*)
+    real(RP), device, intent(in) :: v_(*)
+    real(RP), device, intent(in) :: w_(*)
+    integer, device, intent(in) :: VMapM(Nq,Nq,6,Ne)
+    integer, device, intent(in) :: VMapP(Nq,Nq,6,Ne)
+    real(RP), device, intent(in) :: normal_fn(Nq,Nq,6,Ne,3)
+    real(RP), device, intent(in) :: Fscale(Nq,Nq,6,Ne)
+    real(RP), device, intent(in) :: D1D_pad(Nrow,Ninner)
+    real(RP), device, intent(in) :: Lift_mat(Nq,Nq,Nq,6)
+    real(RP), device, intent(in) :: Escale(Nq,Nq,Nq,Ne,3)
+
+    real(RP), shared :: flux(Nrow,Ncol,2) ! (:,:,1) flux_x, its derivative, then the sum of the scaled x and y derivatives
+                                          ! (:,:,2) flux_y, its derivative, then flux_z and its derivative
+    real(RP), shared :: Dmat(Nrow,Ninner) ! D1D padded with zeros
+    real(RP), shared :: flux_bnd(Nq,Nq,4,epb)
+    real(RP) :: flux_bnd_z(5:6)
+
+    type(subMatrixA_m8n8k4_Real8_Cmajor) :: Dmat_part ! 8x4 part of Dmat
+    type(subMatrixB_m8n8k4_Real8_Cmajor) :: flux_part ! 4x8 part of flux
+    type(subMatrixC_m8n8k4_Real8)        :: deriv1    ! 8x8 part of the derivative, rows 1..8
+    type(subMatrixC_m8n8k4_Real8)        :: deriv2    ! rows 9..16 (Nrow = 16)
+
+    integer :: t, i, j, k, l, s, n, f
+    integer :: ke
+    integer :: cx, cy, cz
+    integer :: Nthr, Ngroup, warp, Nwarp, job, dir, c0
+    integer :: iM, iP
+    real(RP) :: qM, qP
+    real(RP) :: VelM, VelP
+    real(RP) :: alpha
+    real(RP) :: flux_fn
+    real(RP) :: DzFlux
+    real(RP) :: LiftBndFlux
+    !------------------------------------------------------------
+
+    t = threadidx%x
+    Nthr = Nq * Nq * epb
+
+    i = mod( t - 1, Nq ) + 1
+    j = mod( (t - 1) / Nq, Nq ) + 1
+    s = (t - 1) / (Nq * Nq) + 1
+    ke = (blockidx%x - 1) * epb + s
+    cz = i + (j-1)*Nq + (s-1)*Nq*Nq
+
+    warp   = (t - 1) / 32
+    Nwarp  = blockdim%x / 32
+    Ngroup = Ncol / 8
+
+    !- 1. Flux in x and y at the nodes (i,j,1:Nq) into the two matrices,
+    !     element boundary flux (cal_elembnd_flux) at the face node (i,j) of the six faces
+    if ( t <= Nthr ) then
+      do k = 1, Nq
+        cx = j + (k-1)*Nq + (s-1)*Nq*Nq
+        cy = i + (k-1)*Nq + (s-1)*Nq*Nq
+        if ( ke <= Ne ) then
+          flux(i,cx,1) = q(i,j,k,ke) * u(i,j,k,ke)
+          flux(j,cy,2) = q(i,j,k,ke) * v(i,j,k,ke)
+        else
+          flux(i,cx,1) = 0.0_RP
+          flux(j,cy,2) = 0.0_RP
+        end if
+        ! The products read the rows up to Ninner: zero below the line
+        do l = Nq+1, Ninner
+          if ( i == 1 ) flux(l,cx,1) = 0.0_RP
+          if ( j == 1 ) flux(l,cy,2) = 0.0_RP
+        end do
+      end do
+
+      if ( ke <= Ne ) then
+        do f = 1, 6
+          iM = VMapM(i,j,f,ke)
+          iP = VMapP(i,j,f,ke)
+
+          qM = q_(iM)
+          qP = q_(iP)
+
+          VelM = &
+               u_(iM)*normal_fn(i,j,f,ke,1) &
+             + v_(iM)*normal_fn(i,j,f,ke,2) &
+             + w_(iM)*normal_fn(i,j,f,ke,3)
+
+          VelP = &
+               u_(iP)*normal_fn(i,j,f,ke,1) &
+             + v_(iP)*normal_fn(i,j,f,ke,2) &
+             + w_(iP)*normal_fn(i,j,f,ke,3)
+
+          alpha = 0.5_RP * abs( VelP + VelM )
+
+          flux_fn = 0.5_RP * Fscale(i,j,f,ke) * ( &
+               qP * VelP                          &
+             - qM * VelM                          &
+             - alpha * ( qP - qM ) )
+
+          if ( f <= 4 ) then
+            flux_bnd(i,j,f,s) = flux_fn
+          else
+            flux_bnd_z(f) = flux_fn
+          end if
+        end do
+      end if
+    end if
+
+    ! ... and the columns that fill the last group of 8
+    if ( t <= Ncol - Nthr ) then
+      do l = 1, Ninner
+        flux(l,Nthr+t,1) = 0.0_RP
+        flux(l,Nthr+t,2) = 0.0_RP
+      end do
+    end if
+
+    do n = t, Nrow*Ninner, blockdim%x
+      l = (n - 1) / Nrow + 1
+      Dmat(n-(l-1)*Nrow,l) = D1D_pad(n-(l-1)*Nrow,l)
+    end do
+
+    call syncthreads()
+
+    !- 2. Derivatives in x and y: D1D x flux(:,:,dir) for groups of 8 columns.
+    !     The warps share the 2*Ngroup groups of the two directions in turn.
+    !     Every loop over the products has a constant length and no test inside. With a length
+    !     known only at run time, or with a test around a product, nvfortran 26.3 makes code with
+    !     predicated products: they do nothing when the predicate is off, but the profiler counts them.
+    select case ( Ninner )
+    case ( 4 ) ! Nq = 2..4: Nrow = 8
+      do job = warp + 1, 2*Ngroup, Nwarp
+        dir = (job - 1) / Ngroup + 1
+        c0  = 8 * mod( job - 1, Ngroup ) + 1
+
+        deriv1 = 0.0_RP
+        l = 1
+        call wmmaLoadMatrix( flux_part, flux(l,c0,dir), Nrow )
+        call wmmaLoadMatrix( Dmat_part, Dmat(1,l), Nrow )
+        call wmmaMatmul( deriv1, Dmat_part, flux_part, deriv1 )
+        call wmmaStoreMatrix( flux(1,c0,dir), deriv1, Nrow )
+      end do
+    case ( 8 ) ! Nq = 5..8: Nrow = 8
+      do job = warp + 1, 2*Ngroup, Nwarp
+        dir = (job - 1) / Ngroup + 1
+        c0  = 8 * mod( job - 1, Ngroup ) + 1
+
+        deriv1 = 0.0_RP
+        do l = 1, 8, 4
+          call wmmaLoadMatrix( flux_part, flux(l,c0,dir), Nrow )
+          call wmmaLoadMatrix( Dmat_part, Dmat(1,l), Nrow )
+          call wmmaMatmul( deriv1, Dmat_part, flux_part, deriv1 )
+        end do
+        call wmmaStoreMatrix( flux(1,c0,dir), deriv1, Nrow )
+      end do
+    case ( 12 ) ! Nq = 9..12: Nrow = 16
+      do job = warp + 1, 2*Ngroup, Nwarp
+        dir = (job - 1) / Ngroup + 1
+        c0  = 8 * mod( job - 1, Ngroup ) + 1
+
+        deriv1 = 0.0_RP
+        deriv2 = 0.0_RP
+        do l = 1, 12, 4
+          call wmmaLoadMatrix( flux_part, flux(l,c0,dir), Nrow )
+          call wmmaLoadMatrix( Dmat_part, Dmat(1,l), Nrow )
+          call wmmaMatmul( deriv1, Dmat_part, flux_part, deriv1 )
+          call wmmaLoadMatrix( Dmat_part, Dmat(9,l), Nrow )
+          call wmmaMatmul( deriv2, Dmat_part, flux_part, deriv2 )
+        end do
+        call wmmaStoreMatrix( flux(1,c0,dir), deriv1, Nrow )
+        call wmmaStoreMatrix( flux(9,c0,dir), deriv2, Nrow )
+      end do
+    case default ! Nq = 13..16: Nrow = 16
+      do job = warp + 1, 2*Ngroup, Nwarp
+        dir = (job - 1) / Ngroup + 1
+        c0  = 8 * mod( job - 1, Ngroup ) + 1
+
+        deriv1 = 0.0_RP
+        deriv2 = 0.0_RP
+        do l = 1, 16, 4
+          call wmmaLoadMatrix( flux_part, flux(l,c0,dir), Nrow )
+          call wmmaLoadMatrix( Dmat_part, Dmat(1,l), Nrow )
+          call wmmaMatmul( deriv1, Dmat_part, flux_part, deriv1 )
+          call wmmaLoadMatrix( Dmat_part, Dmat(9,l), Nrow )
+          call wmmaMatmul( deriv2, Dmat_part, flux_part, deriv2 )
+        end do
+        call wmmaStoreMatrix( flux(1,c0,dir), deriv1, Nrow )
+        call wmmaStoreMatrix( flux(9,c0,dir), deriv2, Nrow )
+      end do
+    end select
+
+    call syncthreads()
+
+    !- 3. Sum of the scaled x and y derivatives at the nodes (i,j,1:Nq), at the place of DxFlux
+    if ( t <= Nthr .and. ke <= Ne ) then
+      do k = 1, Nq
+        cx = j + (k-1)*Nq + (s-1)*Nq*Nq
+        cy = i + (k-1)*Nq + (s-1)*Nq*Nq
+        flux(i,cx,1) = Escale(i,j,k,ke,1)*flux(i,cx,1) &
+                     + Escale(i,j,k,ke,2)*flux(j,cy,2)
+      end do
+    end if
+
+    call syncthreads()
+
+    !- 4. Flux in z on the z-line (i,j,1:Nq) into the second matrix.
+    !     The columns that fill the last group of 8 are still zero.
+    if ( t <= Nthr ) then
+      do k = 1, Nq
+        if ( ke <= Ne ) then
+          flux(k,cz,2) = q(i,j,k,ke) * w(i,j,k,ke)
+        else
+          flux(k,cz,2) = 0.0_RP
+        end if
+      end do
+      do l = Nq+1, Ninner
+        flux(l,cz,2) = 0.0_RP
+      end do
+    end if
+
+    call syncthreads()
+
+    !- 5. Derivative in z: D1D x flux(:,:,2)
+    select case ( Ninner )
+    case ( 4 ) ! Nq = 2..4: Nrow = 8
+      do job = warp + 1, Ngroup, Nwarp
+        c0 = 8 * (job - 1) + 1
+
+        deriv1 = 0.0_RP
+        l = 1
+        call wmmaLoadMatrix( flux_part, flux(l,c0,2), Nrow )
+        call wmmaLoadMatrix( Dmat_part, Dmat(1,l), Nrow )
+        call wmmaMatmul( deriv1, Dmat_part, flux_part, deriv1 )
+        call wmmaStoreMatrix( flux(1,c0,2), deriv1, Nrow )
+      end do
+    case ( 8 ) ! Nq = 5..8: Nrow = 8
+      do job = warp + 1, Ngroup, Nwarp
+        c0 = 8 * (job - 1) + 1
+
+        deriv1 = 0.0_RP
+        do l = 1, 8, 4
+          call wmmaLoadMatrix( flux_part, flux(l,c0,2), Nrow )
+          call wmmaLoadMatrix( Dmat_part, Dmat(1,l), Nrow )
+          call wmmaMatmul( deriv1, Dmat_part, flux_part, deriv1 )
+        end do
+        call wmmaStoreMatrix( flux(1,c0,2), deriv1, Nrow )
+      end do
+    case ( 12 ) ! Nq = 9..12: Nrow = 16
+      do job = warp + 1, Ngroup, Nwarp
+        c0 = 8 * (job - 1) + 1
+
+        deriv1 = 0.0_RP
+        deriv2 = 0.0_RP
+        do l = 1, 12, 4
+          call wmmaLoadMatrix( flux_part, flux(l,c0,2), Nrow )
+          call wmmaLoadMatrix( Dmat_part, Dmat(1,l), Nrow )
+          call wmmaMatmul( deriv1, Dmat_part, flux_part, deriv1 )
+          call wmmaLoadMatrix( Dmat_part, Dmat(9,l), Nrow )
+          call wmmaMatmul( deriv2, Dmat_part, flux_part, deriv2 )
+        end do
+        call wmmaStoreMatrix( flux(1,c0,2), deriv1, Nrow )
+        call wmmaStoreMatrix( flux(9,c0,2), deriv2, Nrow )
+      end do
+    case default ! Nq = 13..16: Nrow = 16
+      do job = warp + 1, Ngroup, Nwarp
+        c0 = 8 * (job - 1) + 1
+
+        deriv1 = 0.0_RP
+        deriv2 = 0.0_RP
+        do l = 1, 16, 4
+          call wmmaLoadMatrix( flux_part, flux(l,c0,2), Nrow )
+          call wmmaLoadMatrix( Dmat_part, Dmat(1,l), Nrow )
+          call wmmaMatmul( deriv1, Dmat_part, flux_part, deriv1 )
+          call wmmaLoadMatrix( Dmat_part, Dmat(9,l), Nrow )
+          call wmmaMatmul( deriv2, Dmat_part, flux_part, deriv2 )
+        end do
+        call wmmaStoreMatrix( flux(1,c0,2), deriv1, Nrow )
+        call wmmaStoreMatrix( flux(9,c0,2), deriv2, Nrow )
+      end do
+    end select
+
+    call syncthreads()
+
+    !- 6. Scaled z derivative and lifting at the nodes (i,j,1:Nq)
+    if ( t <= Nthr .and. ke <= Ne ) then
+      do k = 1, Nq
+        cx = j + (k-1)*Nq + (s-1)*Nq*Nq
+
+        !- tensorprod_divlike_dirXYZ
+        DzFlux = flux(k,cz,2)
+
+        !- tensorprod_Lift_hexahedral
+        LiftBndFlux = &
+              Lift_mat(i,j,k,1)*flux_bnd(i,k,1,s) &
+            + Lift_mat(i,j,k,2)*flux_bnd(j,k,2,s) &
+            + Lift_mat(i,j,k,3)*flux_bnd(i,k,3,s) &
+            + Lift_mat(i,j,k,4)*flux_bnd(j,k,4,s) &
+            + Lift_mat(i,j,k,5)*flux_bnd_z(5)     &
+            + Lift_mat(i,j,k,6)*flux_bnd_z(6)
+
+        dqdt(i,j,k,ke) = -( &
+             flux(i,cx,1)               &
+           + Escale(i,j,k,ke,3)*DzFlux  &
+           + LiftBndFlux )
+      end do
+    end if
+    return
+  end subroutine cal_tend_fused_tensorcore_kernel
+
+  !> Volume derivative with the odd-even decomposition on the FP64 tensor cores
+  !! + surface lifting.
+  !!
+  !! Thread block and columns as in cal_dqdt_tensorcore_kernel: a 1D block of whole
+  !! warps, thread t <= Nq*Nq*epb is the thread (i,j,s) and handles the nodes
+  !! (i,j,1:Nq); every line of a direction is a column of the matrix eo(:,:,dir).
+  !! The rows are different. With the names of oddeven_operators (mirror index
+  !! l' = Nq+1-l, Nh = Nq/2 mirror pairs, middle index m for odd Nq, M = (Nq+1)/2)
+  !! and Nhalf = Nrow/2, a column holds
+  !!
+  !!   rows 1..M           the even part of the line: e(l) = f(l) + f(l'), and f(m)
+  !!   rows Nhalf+1..+Nh   the odd part of the line:  o(l) = f(l) - f(l')
+  !!
+  !! and zeros in the other rows. The operator Dmat has the two half-size operators
+  !! as its diagonal blocks (rows 1..Nhalf: even, rows Nhalf+1..Nrow: odd), so the
+  !! products of 8 columns need only the two blocks:
+  !!
+  !!   ge(n) = sum_l D1D_even(l,n) * e(l)      in rows 1..Nh of the result
+  !!   go(n) = sum_l D1D_odd(l,n)  * o(l)      in rows Nhalf+1..Nhalf+M
+  !!
+  !! That is Nrow/4 products for 8 columns: 2 for Nq <= 8 (the product without the
+  !! decomposition needs 1 for Nq <= 4 and 2 for Nq = 5..8), 4 for Nq = 9..16
+  !! (6 for Nq = 9..12, 8 for Nq = 13..16). The threads do the additions of the
+  !! decomposition:
+  !!
+  !!   1. Thread (i,j,s) writes the flux at its nodes into the three matrices: f(l)
+  !!      to row l for l <= M, f(l') to row Nhalf+l.
+  !!   2. Thread t forms e and o in column t of the three matrices (rows l and
+  !!      Nhalf+l). Column t is the x-line (1:Nq,i,j), the y-line (i,1:Nq,j) and the
+  !!      z-line (i,j,1:Nq) of its element.
+  !!   3. Products. The result replaces e and o.
+  !!   4. Thread (i,j,s) reads ge and go for its nodes, forms the derivative
+  !!      g(n) = go(n) + ge(n), g(n') = go(n) - ge(n), g(m) = go(m), and finishes the
+  !!      nodes as cal_dqdt_kernel does (Escale, lifting).
+  attributes(global) subroutine cal_dqdt_oddeven_tensorcore_kernel( dqdt, & ! (out)
+    q, u, v, w, flux_bnd,          & ! (in)
+    D1D_eo_pad, Lift_mat, Escale,  & ! (in)
+    Nq, Ne, epb,                   & ! (in)
+    Nrow, Ncol                     ) ! (in)
+    use wmma
+    implicit none
+    integer, value :: Nq
+    integer, value :: Ne
+    integer, value :: epb
+    integer, value :: Nrow   ! Nq rounded up to a multiple of 8
+    integer, value :: Ncol   ! Nq*Nq*epb rounded up to a multiple of 8
+    real(RP), device :: dqdt(Nq,Nq,Nq,Ne)
+    real(RP), device, intent(in) :: q(Nq,Nq,Nq,*)
+    real(RP), device, intent(in) :: u(Nq,Nq,Nq,*)
+    real(RP), device, intent(in) :: v(Nq,Nq,Nq,*)
+    real(RP), device, intent(in) :: w(Nq,Nq,Nq,*)
+    real(RP), device, intent(in) :: flux_bnd(Nq,Nq,6,Ne)
+    real(RP), device, intent(in) :: D1D_eo_pad(Nrow,Nrow)
+    real(RP), device, intent(in) :: Lift_mat(Nq,Nq,Nq,6)
+    real(RP), device, intent(in) :: Escale(Nq,Nq,Nq,Ne,3)
+
+    real(RP), shared :: eo(Nrow,Ncol,3) ! the flux, then its even and odd part, then ge and go
+    real(RP), shared :: Dmat(Nrow,Nrow) ! the two half-size operators, padded with zeros
+
+    type(subMatrixA_m8n8k4_Real8_Cmajor) :: Dmat_part ! 8x4 part of Dmat
+    type(subMatrixB_m8n8k4_Real8_Cmajor) :: eo_part   ! 4x8 part of eo
+    type(subMatrixC_m8n8k4_Real8)        :: deriv1    ! 8x8 part of the result, rows 1..8
+    type(subMatrixC_m8n8k4_Real8)        :: deriv2    ! rows 9..16 (Nrow = 16)
+
+    integer :: t, i, j, k, l, s, n
+    integer :: ke
+    integer :: cx, cy
+    integer :: Nthr, Ngroup, warp, Nwarp, job, dir, c0
+    integer :: Nh, M, Nhalf
+    integer :: ri, rj, rk ! row of the flux at position i, j, k of a line (step 1)
+    integer :: ni, nj, nk ! row of ge for position i, j, k of a line (step 4)
+    real(RP) :: si, sj, sk ! sign of ge in the derivative at position i, j, k
+    real(RP) :: f1, f2
+    real(RP) :: DxFlux, DyFlux, DzFlux
+    real(RP) :: LiftBndFlux
+    !------------------------------------------------------------
+
+    t = threadidx%x
+    Nthr = Nq * Nq * epb
+
+    i = mod( t - 1, Nq ) + 1
+    j = mod( (t - 1) / Nq, Nq ) + 1
+    s = (t - 1) / (Nq * Nq) + 1
+    ke = (blockidx%x - 1) * epb + s
+
+    Nh    = Nq / 2
+    M     = (Nq + 1) / 2
+    Nhalf = Nrow / 2
+
+    !- 1. Flux at the nodes (i,j,1:Nq) into the three matrices.
+    !     Column t (the z-line of the thread) is i + (j-1)*Nq + (s-1)*Nq*Nq.
+    if ( t <= Nthr ) then
+      ri = i
+      if ( i > M ) ri = Nhalf + Nq + 1 - i
+      rj = j
+      if ( j > M ) rj = Nhalf + Nq + 1 - j
+      do k = 1, Nq
+        cx = j + (k-1)*Nq + (s-1)*Nq*Nq
+        cy = i + (k-1)*Nq + (s-1)*Nq*Nq
+        rk = k
+        if ( k > M ) rk = Nhalf + Nq + 1 - k
+        if ( ke <= Ne ) then
+          eo(ri,cx,1) = q(i,j,k,ke) * u(i,j,k,ke)
+          eo(rj,cy,2) = q(i,j,k,ke) * v(i,j,k,ke)
+          eo(rk,t ,3) = q(i,j,k,ke) * w(i,j,k,ke)
+        else
+          eo(ri,cx,1) = 0.0_RP
+          eo(rj,cy,2) = 0.0_RP
+          eo(rk,t ,3) = 0.0_RP
+        end if
+      end do
+      ! The products read all rows: zero in the rows of column t without a value
+      do l = M+1, Nhalf
+        eo(l,t,1) = 0.0_RP
+        eo(l,t,2) = 0.0_RP
+        eo(l,t,3) = 0.0_RP
+      end do
+      do l = Nhalf+Nh+1, Nrow
+        eo(l,t,1) = 0.0_RP
+        eo(l,t,2) = 0.0_RP
+        eo(l,t,3) = 0.0_RP
+      end do
+    end if
+
+    ! ... and the columns that fill the last group of 8
+    if ( t <= Ncol - Nthr ) then
+      do l = 1, Nrow
+        eo(l,Nthr+t,1) = 0.0_RP
+        eo(l,Nthr+t,2) = 0.0_RP
+        eo(l,Nthr+t,3) = 0.0_RP
+      end do
+    end if
+
+    do n = t, Nrow*Nrow, blockdim%x
+      l = (n - 1) / Nrow + 1
+      Dmat(n-(l-1)*Nrow,l) = D1D_eo_pad(n-(l-1)*Nrow,l)
+    end do
+
+    call syncthreads()
+
+    !- 2. Even and odd part of the three lines in column t
+    if ( t <= Nthr ) then
+      do l = 1, Nh
+        f1 = eo(l      ,t,1)
+        f2 = eo(Nhalf+l,t,1)
+        eo(l      ,t,1) = f1 + f2
+        eo(Nhalf+l,t,1) = f1 - f2
+
+        f1 = eo(l      ,t,2)
+        f2 = eo(Nhalf+l,t,2)
+        eo(l      ,t,2) = f1 + f2
+        eo(Nhalf+l,t,2) = f1 - f2
+
+        f1 = eo(l      ,t,3)
+        f2 = eo(Nhalf+l,t,3)
+        eo(l      ,t,3) = f1 + f2
+        eo(Nhalf+l,t,3) = f1 - f2
+      end do
+    end if
+
+    call syncthreads()
+
+    !- 3. Products: Dmat x eo(:,:,dir) for groups of 8 columns, only the two diagonal
+    !     blocks of Dmat. The warps share the 3*Ngroup groups of the three directions in turn.
+    !     Every loop over the products has a constant length and no test inside. With a length
+    !     known only at run time, or with a test around a product, nvfortran 26.3 makes code with
+    !     predicated products: they do nothing when the predicate is off, but the profiler counts them.
+    warp   = (t - 1) / 32
+    Nwarp  = blockdim%x / 32
+    Ngroup = Ncol / 8
+    if ( Nrow == 16 ) then
+      do job = warp + 1, 3*Ngroup, Nwarp
+        dir = (job - 1) / Ngroup + 1
+        c0  = 8 * mod( job - 1, Ngroup ) + 1
+
+        deriv1 = 0.0_RP
+        deriv2 = 0.0_RP
+        ! even part: ge to the rows 1..8
+        do l = 1, 8, 4
+          call wmmaLoadMatrix( eo_part, eo(l,c0,dir), Nrow )
+          call wmmaLoadMatrix( Dmat_part, Dmat(1,l), Nrow )
+          call wmmaMatmul( deriv1, Dmat_part, eo_part, deriv1 )
+        end do
+        ! odd part: go to the rows 9..16
+        do l = 9, 16, 4
+          call wmmaLoadMatrix( eo_part, eo(l,c0,dir), Nrow )
+          call wmmaLoadMatrix( Dmat_part, Dmat(9,l), Nrow )
+          call wmmaMatmul( deriv2, Dmat_part, eo_part, deriv2 )
+        end do
+        call wmmaStoreMatrix( eo(1,c0,dir), deriv1, Nrow )
+        call wmmaStoreMatrix( eo(9,c0,dir), deriv2, Nrow )
+      end do
+    else
+      do job = warp + 1, 3*Ngroup, Nwarp
+        dir = (job - 1) / Ngroup + 1
+        c0  = 8 * mod( job - 1, Ngroup ) + 1
+
+        deriv1 = 0.0_RP
+        ! l = 1: even part, ge to the rows 1..4.  l = 5: odd part, go to the rows 5..8
+        do l = 1, 8, 4
+          call wmmaLoadMatrix( eo_part, eo(l,c0,dir), Nrow )
+          call wmmaLoadMatrix( Dmat_part, Dmat(1,l), Nrow )
+          call wmmaMatmul( deriv1, Dmat_part, eo_part, deriv1 )
+        end do
+        call wmmaStoreMatrix( eo(1,c0,dir), deriv1, Nrow )
+      end do
+    end if
+
+    call syncthreads()
+
+    !- 4. Derivative from ge and go, scaling and lifting at the nodes (i,j,1:Nq).
+    !     At the middle node ge is not used (its row holds zero).
+    if ( t <= Nthr .and. ke <= Ne ) then
+      ni = min( i, Nq + 1 - i )
+      si = 0.0_RP
+      if ( i <= Nh ) si =  1.0_RP
+      if ( i >  M  ) si = -1.0_RP
+      nj = min( j, Nq + 1 - j )
+      sj = 0.0_RP
+      if ( j <= Nh ) sj =  1.0_RP
+      if ( j >  M  ) sj = -1.0_RP
+      do k = 1, Nq
+        cx = j + (k-1)*Nq + (s-1)*Nq*Nq
+        cy = i + (k-1)*Nq + (s-1)*Nq*Nq
+        nk = min( k, Nq + 1 - k )
+        sk = 0.0_RP
+        if ( k <= Nh ) sk =  1.0_RP
+        if ( k >  M  ) sk = -1.0_RP
+
+        !- tensorprod_divlike_dirXYZ
+        DxFlux = eo(Nhalf+ni,cx,1) + si * eo(ni,cx,1)
+        DyFlux = eo(Nhalf+nj,cy,2) + sj * eo(nj,cy,2)
+        DzFlux = eo(Nhalf+nk,t ,3) + sk * eo(nk,t ,3)
+
+        !- tensorprod_Lift_hexahedral
+        LiftBndFlux = &
+              Lift_mat(i,j,k,1)*flux_bnd(i,k,1,ke) &
+            + Lift_mat(i,j,k,2)*flux_bnd(j,k,2,ke) &
+            + Lift_mat(i,j,k,3)*flux_bnd(i,k,3,ke) &
+            + Lift_mat(i,j,k,4)*flux_bnd(j,k,4,ke) &
+            + Lift_mat(i,j,k,5)*flux_bnd(i,j,5,ke) &
+            + Lift_mat(i,j,k,6)*flux_bnd(i,j,6,ke)
+
+        dqdt(i,j,k,ke) = -( &
+             Escale(i,j,k,ke,1)*DxFlux &
+           + Escale(i,j,k,ke,2)*DyFlux &
+           + Escale(i,j,k,ke,3)*DzFlux &
+           + LiftBndFlux )
+      end do
+    end if
+    return
+  end subroutine cal_dqdt_oddeven_tensorcore_kernel
+
+  !> Element boundary flux + volume derivative with the odd-even decomposition on
+  !! the FP64 tensor cores + surface lifting in one kernel.
+  !!
+  !! The products and the rows of the matrices are those of
+  !! cal_dqdt_oddeven_tensorcore_kernel, the boundary flux and the two matrices in
+  !! shared memory are those of cal_tend_fused_tensorcore_kernel:
+  !!
+  !!   1. Thread (i,j,s) writes flux_x and flux_y at its nodes into the two matrices
+  !!      and calculates the boundary flux at its six face nodes.
+  !!   2. Thread t forms the even and the odd part in column t of the two matrices.
+  !!   3. Products for x and y.
+  !!   4. Thread (i,j,s) keeps Escale(:,1)*DxFlux + Escale(:,2)*DyFlux of its nodes
+  !!      in a thread-private line (div_flux). There is no place for it in shared
+  !!      memory: ge and go of a pair of mirror nodes are read by two threads.
+  !!   5. It writes the even and the odd part of flux_z of its z-line into column t
+  !!      of the first matrix.
+  !!   6. Products for z.
+  !!   7. It finishes its nodes with Escale(:,3)*DzFlux and the lifting.
+  !!
+  !! q, u, v, w (element view) and q_, u_, v_, w_ (node view, halo included)
+  !! are the same device arrays.
+  attributes(global) subroutine cal_tend_fused_oddeven_tensorcore_kernel( dqdt, & ! (out)
+    q, u, v, w,                      & ! (in)
+    q_, u_, v_, w_,                  & ! (in)
+    VMapM, VMapP, normal_fn, Fscale, & ! (in)
+    D1D_eo_pad, Lift_mat, Escale,    & ! (in)
+    Nq, Ne, epb,                     & ! (in)
+    Nrow, Ncol                       ) ! (in)
+    use wmma
+    implicit none
+    integer, value :: Nq
+    integer, value :: Ne
+    integer, value :: epb
+    integer, value :: Nrow   ! Nq rounded up to a multiple of 8
+    integer, value :: Ncol   ! Nq*Nq*epb rounded up to a multiple of 8
+    real(RP), device :: dqdt(Nq,Nq,Nq,Ne)
+    real(RP), device, intent(in) :: q(Nq,Nq,Nq,*)
+    real(RP), device, intent(in) :: u(Nq,Nq,Nq,*)
+    real(RP), device, intent(in) :: v(Nq,Nq,Nq,*)
+    real(RP), device, intent(in) :: w(Nq,Nq,Nq,*)
+    real(RP), device, intent(in) :: q_(*)
+    real(RP), device, intent(in) :: u_(*)
+    real(RP), device, intent(in) :: v_(*)
+    real(RP), device, intent(in) :: w_(*)
+    integer, device, intent(in) :: VMapM(Nq,Nq,6,Ne)
+    integer, device, intent(in) :: VMapP(Nq,Nq,6,Ne)
+    real(RP), device, intent(in) :: normal_fn(Nq,Nq,6,Ne,3)
+    real(RP), device, intent(in) :: Fscale(Nq,Nq,6,Ne)
+    real(RP), device, intent(in) :: D1D_eo_pad(Nrow,Nrow)
+    real(RP), device, intent(in) :: Lift_mat(Nq,Nq,Nq,6)
+    real(RP), device, intent(in) :: Escale(Nq,Nq,Nq,Ne,3)
+
+    real(RP), shared :: eo(Nrow,Ncol,2) ! (:,:,1) x direction, then the z direction
+                                        ! (:,:,2) y direction
+    real(RP), shared :: Dmat(Nrow,Nrow) ! the two half-size operators, padded with zeros
+    real(RP), shared :: flux_bnd(Nq,Nq,4,epb)
+    real(RP) :: flux_bnd_z(5:6)
+    real(RP) :: div_flux(FUSED_NQ_MAX)  ! sum of the scaled x and y derivatives at the nodes (i,j,1:Nq)
+
+    type(subMatrixA_m8n8k4_Real8_Cmajor) :: Dmat_part ! 8x4 part of Dmat
+    type(subMatrixB_m8n8k4_Real8_Cmajor) :: eo_part   ! 4x8 part of eo
+    type(subMatrixC_m8n8k4_Real8)        :: deriv1    ! 8x8 part of the result, rows 1..8
+    type(subMatrixC_m8n8k4_Real8)        :: deriv2    ! rows 9..16 (Nrow = 16)
+
+    integer :: t, i, j, k, l, s, n, f, lm
+    integer :: ke
+    integer :: cx, cy
+    integer :: Nthr, Ngroup, warp, Nwarp, job, dir, c0
+    integer :: Nh, M, Nhalf
+    integer :: ri, rj
+    integer :: ni, nj, nk
+    real(RP) :: si, sj, sk
+    integer :: iM, iP
+    real(RP) :: qM, qP
+    real(RP) :: VelM, VelP
+    real(RP) :: alpha
+    real(RP) :: flux_fn
+    real(RP) :: f1, f2
+    real(RP) :: DzFlux
+    real(RP) :: LiftBndFlux
+    !------------------------------------------------------------
+
+    t = threadidx%x
+    Nthr = Nq * Nq * epb
+
+    i = mod( t - 1, Nq ) + 1
+    j = mod( (t - 1) / Nq, Nq ) + 1
+    s = (t - 1) / (Nq * Nq) + 1
+    ke = (blockidx%x - 1) * epb + s
+
+    Nh    = Nq / 2
+    M     = (Nq + 1) / 2
+    Nhalf = Nrow / 2
+
+    warp   = (t - 1) / 32
+    Nwarp  = blockdim%x / 32
+    Ngroup = Ncol / 8
+
+    !- 1. Flux in x and y at the nodes (i,j,1:Nq) into the two matrices,
+    !     element boundary flux (cal_elembnd_flux) at the face node (i,j) of the six faces
+    if ( t <= Nthr ) then
+      ri = i
+      if ( i > M ) ri = Nhalf + Nq + 1 - i
+      rj = j
+      if ( j > M ) rj = Nhalf + Nq + 1 - j
+      do k = 1, Nq
+        cx = j + (k-1)*Nq + (s-1)*Nq*Nq
+        cy = i + (k-1)*Nq + (s-1)*Nq*Nq
+        if ( ke <= Ne ) then
+          eo(ri,cx,1) = q(i,j,k,ke) * u(i,j,k,ke)
+          eo(rj,cy,2) = q(i,j,k,ke) * v(i,j,k,ke)
+        else
+          eo(ri,cx,1) = 0.0_RP
+          eo(rj,cy,2) = 0.0_RP
+        end if
+      end do
+      ! The products read all rows: zero in the rows of column t without a value
+      do l = M+1, Nhalf
+        eo(l,t,1) = 0.0_RP
+        eo(l,t,2) = 0.0_RP
+      end do
+      do l = Nhalf+Nh+1, Nrow
+        eo(l,t,1) = 0.0_RP
+        eo(l,t,2) = 0.0_RP
+      end do
+
+      if ( ke <= Ne ) then
+        do f = 1, 6
+          iM = VMapM(i,j,f,ke)
+          iP = VMapP(i,j,f,ke)
+
+          qM = q_(iM)
+          qP = q_(iP)
+
+          VelM = &
+               u_(iM)*normal_fn(i,j,f,ke,1) &
+             + v_(iM)*normal_fn(i,j,f,ke,2) &
+             + w_(iM)*normal_fn(i,j,f,ke,3)
+
+          VelP = &
+               u_(iP)*normal_fn(i,j,f,ke,1) &
+             + v_(iP)*normal_fn(i,j,f,ke,2) &
+             + w_(iP)*normal_fn(i,j,f,ke,3)
+
+          alpha = 0.5_RP * abs( VelP + VelM )
+
+          flux_fn = 0.5_RP * Fscale(i,j,f,ke) * ( &
+               qP * VelP                          &
+             - qM * VelM                          &
+             - alpha * ( qP - qM ) )
+
+          if ( f <= 4 ) then
+            flux_bnd(i,j,f,s) = flux_fn
+          else
+            flux_bnd_z(f) = flux_fn
+          end if
+        end do
+      end if
+    end if
+
+    ! ... and the columns that fill the last group of 8
+    if ( t <= Ncol - Nthr ) then
+      do l = 1, Nrow
+        eo(l,Nthr+t,1) = 0.0_RP
+        eo(l,Nthr+t,2) = 0.0_RP
+      end do
+    end if
+
+    do n = t, Nrow*Nrow, blockdim%x
+      l = (n - 1) / Nrow + 1
+      Dmat(n-(l-1)*Nrow,l) = D1D_eo_pad(n-(l-1)*Nrow,l)
+    end do
+
+    call syncthreads()
+
+    !- 2. Even and odd part of the x-line and the y-line in column t
+    if ( t <= Nthr ) then
+      do l = 1, Nh
+        f1 = eo(l      ,t,1)
+        f2 = eo(Nhalf+l,t,1)
+        eo(l      ,t,1) = f1 + f2
+        eo(Nhalf+l,t,1) = f1 - f2
+
+        f1 = eo(l      ,t,2)
+        f2 = eo(Nhalf+l,t,2)
+        eo(l      ,t,2) = f1 + f2
+        eo(Nhalf+l,t,2) = f1 - f2
+      end do
+    end if
+
+    call syncthreads()
+
+    !- 3. Products for x and y: Dmat x eo(:,:,dir) for groups of 8 columns, only the
+    !     two diagonal blocks of Dmat. The warps share the 2*Ngroup groups in turn.
+    !     Every loop over the products has a constant length and no test inside. With a length
+    !     known only at run time, or with a test around a product, nvfortran 26.3 makes code with
+    !     predicated products: they do nothing when the predicate is off, but the profiler counts them.
+    if ( Nrow == 16 ) then
+      do job = warp + 1, 2*Ngroup, Nwarp
+        dir = (job - 1) / Ngroup + 1
+        c0  = 8 * mod( job - 1, Ngroup ) + 1
+
+        deriv1 = 0.0_RP
+        deriv2 = 0.0_RP
+        ! even part: ge to the rows 1..8
+        do l = 1, 8, 4
+          call wmmaLoadMatrix( eo_part, eo(l,c0,dir), Nrow )
+          call wmmaLoadMatrix( Dmat_part, Dmat(1,l), Nrow )
+          call wmmaMatmul( deriv1, Dmat_part, eo_part, deriv1 )
+        end do
+        ! odd part: go to the rows 9..16
+        do l = 9, 16, 4
+          call wmmaLoadMatrix( eo_part, eo(l,c0,dir), Nrow )
+          call wmmaLoadMatrix( Dmat_part, Dmat(9,l), Nrow )
+          call wmmaMatmul( deriv2, Dmat_part, eo_part, deriv2 )
+        end do
+        call wmmaStoreMatrix( eo(1,c0,dir), deriv1, Nrow )
+        call wmmaStoreMatrix( eo(9,c0,dir), deriv2, Nrow )
+      end do
+    else
+      do job = warp + 1, 2*Ngroup, Nwarp
+        dir = (job - 1) / Ngroup + 1
+        c0  = 8 * mod( job - 1, Ngroup ) + 1
+
+        deriv1 = 0.0_RP
+        ! l = 1: even part, ge to the rows 1..4.  l = 5: odd part, go to the rows 5..8
+        do l = 1, 8, 4
+          call wmmaLoadMatrix( eo_part, eo(l,c0,dir), Nrow )
+          call wmmaLoadMatrix( Dmat_part, Dmat(1,l), Nrow )
+          call wmmaMatmul( deriv1, Dmat_part, eo_part, deriv1 )
+        end do
+        call wmmaStoreMatrix( eo(1,c0,dir), deriv1, Nrow )
+      end do
+    end if
+
+    call syncthreads()
+
+    !- 4. Sum of the scaled x and y derivatives at the nodes (i,j,1:Nq).
+    !     At the middle node ge is not used (its row holds zero).
+    if ( t <= Nthr .and. ke <= Ne ) then
+      ni = min( i, Nq + 1 - i )
+      si = 0.0_RP
+      if ( i <= Nh ) si =  1.0_RP
+      if ( i >  M  ) si = -1.0_RP
+      nj = min( j, Nq + 1 - j )
+      sj = 0.0_RP
+      if ( j <= Nh ) sj =  1.0_RP
+      if ( j >  M  ) sj = -1.0_RP
+      do k = 1, Nq
+        cx = j + (k-1)*Nq + (s-1)*Nq*Nq
+        cy = i + (k-1)*Nq + (s-1)*Nq*Nq
+        div_flux(k) = Escale(i,j,k,ke,1) * ( eo(Nhalf+ni,cx,1) + si * eo(ni,cx,1) ) &
+                    + Escale(i,j,k,ke,2) * ( eo(Nhalf+nj,cy,2) + sj * eo(nj,cy,2) )
+      end do
+    end if
+
+    call syncthreads()
+
+    !- 5. Even and odd part of flux_z on the z-line (i,j,1:Nq) into column t of the
+    !     first matrix. The columns that fill the last group of 8 are still zero.
+    if ( t <= Nthr ) then
+      do l = 1, Nh
+        lm = Nq + 1 - l
+        if ( ke <= Ne ) then
+          f1 = q(i,j,l ,ke) * w(i,j,l ,ke)
+          f2 = q(i,j,lm,ke) * w(i,j,lm,ke)
+        else
+          f1 = 0.0_RP
+          f2 = 0.0_RP
+        end if
+        eo(l      ,t,1) = f1 + f2
+        eo(Nhalf+l,t,1) = f1 - f2
+      end do
+      if ( M > Nh ) then
+        if ( ke <= Ne ) then
+          eo(M,t,1) = q(i,j,M,ke) * w(i,j,M,ke)
+        else
+          eo(M,t,1) = 0.0_RP
+        end if
+      end if
+      do l = M+1, Nhalf
+        eo(l,t,1) = 0.0_RP
+      end do
+      do l = Nhalf+Nh+1, Nrow
+        eo(l,t,1) = 0.0_RP
+      end do
+    end if
+
+    call syncthreads()
+
+    !- 6. Products for z: Dmat x eo(:,:,1)
+    if ( Nrow == 16 ) then
+      do job = warp + 1, Ngroup, Nwarp
+        c0 = 8 * (job - 1) + 1
+
+        deriv1 = 0.0_RP
+        deriv2 = 0.0_RP
+        ! even part: ge to the rows 1..8
+        do l = 1, 8, 4
+          call wmmaLoadMatrix( eo_part, eo(l,c0,1), Nrow )
+          call wmmaLoadMatrix( Dmat_part, Dmat(1,l), Nrow )
+          call wmmaMatmul( deriv1, Dmat_part, eo_part, deriv1 )
+        end do
+        ! odd part: go to the rows 9..16
+        do l = 9, 16, 4
+          call wmmaLoadMatrix( eo_part, eo(l,c0,1), Nrow )
+          call wmmaLoadMatrix( Dmat_part, Dmat(9,l), Nrow )
+          call wmmaMatmul( deriv2, Dmat_part, eo_part, deriv2 )
+        end do
+        call wmmaStoreMatrix( eo(1,c0,1), deriv1, Nrow )
+        call wmmaStoreMatrix( eo(9,c0,1), deriv2, Nrow )
+      end do
+    else
+      do job = warp + 1, Ngroup, Nwarp
+        c0 = 8 * (job - 1) + 1
+
+        deriv1 = 0.0_RP
+        ! l = 1: even part, ge to the rows 1..4.  l = 5: odd part, go to the rows 5..8
+        do l = 1, 8, 4
+          call wmmaLoadMatrix( eo_part, eo(l,c0,1), Nrow )
+          call wmmaLoadMatrix( Dmat_part, Dmat(1,l), Nrow )
+          call wmmaMatmul( deriv1, Dmat_part, eo_part, deriv1 )
+        end do
+        call wmmaStoreMatrix( eo(1,c0,1), deriv1, Nrow )
+      end do
+    end if
+
+    call syncthreads()
+
+    !- 7. Scaled z derivative and lifting at the nodes (i,j,1:Nq)
+    if ( t <= Nthr .and. ke <= Ne ) then
+      do k = 1, Nq
+        nk = min( k, Nq + 1 - k )
+        sk = 0.0_RP
+        if ( k <= Nh ) sk =  1.0_RP
+        if ( k >  M  ) sk = -1.0_RP
+
+        !- tensorprod_divlike_dirXYZ
+        DzFlux = eo(Nhalf+nk,t,1) + sk * eo(nk,t,1)
+
+        !- tensorprod_Lift_hexahedral
+        LiftBndFlux = &
+              Lift_mat(i,j,k,1)*flux_bnd(i,k,1,s) &
+            + Lift_mat(i,j,k,2)*flux_bnd(j,k,2,s) &
+            + Lift_mat(i,j,k,3)*flux_bnd(i,k,3,s) &
+            + Lift_mat(i,j,k,4)*flux_bnd(j,k,4,s) &
+            + Lift_mat(i,j,k,5)*flux_bnd_z(5)     &
+            + Lift_mat(i,j,k,6)*flux_bnd_z(6)
+
+        dqdt(i,j,k,ke) = -( &
+             div_flux(k)                &
+           + Escale(i,j,k,ke,3)*DzFlux  &
+           + LiftBndFlux )
+      end do
+    end if
+    return
+  end subroutine cal_tend_fused_oddeven_tensorcore_kernel
 end module mod_advect3d_eq_cuda

@@ -34,6 +34,12 @@ module mod_advect3d_eq
   integer, parameter :: TEND_KERNEL_TYPEID_FUSED_ODDEVEN = 5
   !> ID of the CUDA Fortran kernels with the derivatives of cal_dqdt on the FP64 tensor cores
   integer, parameter :: TEND_KERNEL_TYPEID_TENSORCORE = 6
+  !> ID of the fused CUDA Fortran kernel with the derivatives on the FP64 tensor cores
+  integer, parameter :: TEND_KERNEL_TYPEID_FUSED_TENSORCORE = 7
+  !> ID of the CUDA Fortran kernels with the odd-even decomposition on the FP64 tensor cores in cal_dqdt
+  integer, parameter :: TEND_KERNEL_TYPEID_ODDEVEN_TENSORCORE = 8
+  !> ID of the fused CUDA Fortran kernel with the odd-even decomposition on the FP64 tensor cores
+  integer, parameter :: TEND_KERNEL_TYPEID_FUSED_ODDEVEN_TENSORCORE = 9
 
   !- Comparison of the CUDA kernels with the host kernels (TendencyKernel_Check)
   logical :: tend_kernel_check = .false.
@@ -53,7 +59,7 @@ contains
     Nq, Np, NfpTot, Ne, NeA )                  ! (in)
     use, intrinsic :: iso_fortran_env, only: error_unit
     use mod_advect3d_eq_cuda, only: advect3d_eq_cuda_setup, &
-      advect3d_eq_cuda_fused_available, advect3d_eq_cuda_tensorcore_available
+      advect3d_eq_cuda_kernel_available
     implicit none
     character(len=*), intent(in) :: tend_kernel_type
     logical, intent(in) :: tend_kernel_check_
@@ -88,6 +94,12 @@ contains
       tend_kernel_typeid = TEND_KERNEL_TYPEID_FUSED_ODDEVEN
     case ("TENSORCORE")
       tend_kernel_typeid = TEND_KERNEL_TYPEID_TENSORCORE
+    case ("FUSED_TENSORCORE")
+      tend_kernel_typeid = TEND_KERNEL_TYPEID_FUSED_TENSORCORE
+    case ("ODDEVEN_TENSORCORE")
+      tend_kernel_typeid = TEND_KERNEL_TYPEID_ODDEVEN_TENSORCORE
+    case ("FUSED_ODDEVEN_TENSORCORE")
+      tend_kernel_typeid = TEND_KERNEL_TYPEID_FUSED_ODDEVEN_TENSORCORE
     case default
       write(error_unit,'(2A)') "Error: unsupported TendencyKernel_Type: ", trim(tend_kernel_type)
       flush(error_unit)
@@ -101,9 +113,7 @@ contains
         VMapM, VMapP, normal_fn, Escale, Fscale, & ! (in)
         Nq, Np, NfpTot, Ne, NeA )                  ! (in)
 
-      if ( ( is_fused_kernel() .and. .not. advect3d_eq_cuda_fused_available() ) .or.     &
-           ( tend_kernel_typeid == TEND_KERNEL_TYPEID_TENSORCORE                         &
-             .and. .not. advect3d_eq_cuda_tensorcore_available() )                ) then
+      if ( .not. advect3d_eq_cuda_kernel_available( trim(tend_kernel_type) ) ) then
         write(error_unit,'(3A,I0,A)') &
           'Error: TendencyKernel_Type = "', trim(tend_kernel_type), &
           '" is not available on this GPU for PolyOrder = ', Nq-1, ' (shared memory).'
@@ -155,8 +165,10 @@ contains
     Nq, Np, NfpTot, Ne, NeA )                  ! (in)
     use mod_advect3d_eq_cuda, only: &
       cal_elembnd_flux_cuda, cal_dqdt_cuda, cal_dqdt_oddeven_cuda, &
-      cal_dqdt_tensorcore_cuda,                                    &
-      cal_tend_fused_cuda, cal_tend_fused_oddeven_cuda
+      cal_dqdt_tensorcore_cuda, cal_dqdt_oddeven_tensorcore_cuda,  &
+      cal_tend_fused_cuda, cal_tend_fused_oddeven_cuda,            &
+      cal_tend_fused_tensorcore_cuda,                              &
+      cal_tend_fused_oddeven_tensorcore_cuda
      implicit none
     integer, intent(in) :: Nq
     integer, intent(in) :: Np
@@ -180,7 +192,15 @@ contains
 
     !------------------------------------------------------------
 
-    if ( tend_kernel_typeid == TEND_KERNEL_TYPEID_FUSED_ODDEVEN ) then
+    if ( tend_kernel_typeid == TEND_KERNEL_TYPEID_FUSED_ODDEVEN_TENSORCORE ) then
+      call Timer_start(timer_tend_fused)
+      call cal_tend_fused_oddeven_tensorcore_cuda()
+      call Timer_stop(timer_tend_fused)
+    else if ( tend_kernel_typeid == TEND_KERNEL_TYPEID_FUSED_TENSORCORE ) then
+      call Timer_start(timer_tend_fused)
+      call cal_tend_fused_tensorcore_cuda()
+      call Timer_stop(timer_tend_fused)
+    else if ( tend_kernel_typeid == TEND_KERNEL_TYPEID_FUSED_ODDEVEN ) then
       call Timer_start(timer_tend_fused)
       call cal_tend_fused_oddeven_cuda()
       call Timer_stop(timer_tend_fused)
@@ -195,6 +215,14 @@ contains
 
       call Timer_start(timer_dqdt)
       call cal_dqdt_oddeven_cuda()
+      call Timer_stop(timer_dqdt)
+    else if ( tend_kernel_typeid == TEND_KERNEL_TYPEID_ODDEVEN_TENSORCORE ) then
+      call Timer_start(timer_ebnd_flux)
+      call cal_elembnd_flux_cuda()
+      call Timer_stop(timer_ebnd_flux)
+
+      call Timer_start(timer_dqdt)
+      call cal_dqdt_oddeven_tensorcore_cuda()
       call Timer_stop(timer_dqdt)
     else if ( tend_kernel_typeid == TEND_KERNEL_TYPEID_TENSORCORE ) then
       call Timer_start(timer_ebnd_flux)
@@ -295,8 +323,10 @@ contains
     implicit none
     logical :: fused
     !------------------------------------------------------------
-    fused = ( tend_kernel_typeid == TEND_KERNEL_TYPEID_FUSED &
-         .or. tend_kernel_typeid == TEND_KERNEL_TYPEID_FUSED_ODDEVEN )
+    fused = ( tend_kernel_typeid == TEND_KERNEL_TYPEID_FUSED                    &
+         .or. tend_kernel_typeid == TEND_KERNEL_TYPEID_FUSED_ODDEVEN            &
+         .or. tend_kernel_typeid == TEND_KERNEL_TYPEID_FUSED_TENSORCORE         &
+         .or. tend_kernel_typeid == TEND_KERNEL_TYPEID_FUSED_ODDEVEN_TENSORCORE )
     return
   end function is_fused_kernel
 

@@ -119,7 +119,9 @@ contains
     real(RP) :: vel_y = 1.0_RP
     real(RP) :: vel_z = 1.0_RP
     character(len=8) :: DGOptrKernel_OptType = "OPT1" ! GENERAL or OPT1
-    character(len=16) :: TendencyKernel_Type = "CPU"  ! CPU, CUDA, FUSED, ODDEVEN, FUSED_ODDEVEN or TENSORCORE
+    ! CPU, CUDA, FUSED, ODDEVEN, FUSED_ODDEVEN, TENSORCORE,
+    ! FUSED_TENSORCORE, ODDEVEN_TENSORCORE or FUSED_ODDEVEN_TENSORCORE
+    character(len=32) :: TendencyKernel_Type = "CPU"
     logical :: TendencyKernel_Check = .false.         ! Compare the CUDA kernels with the host kernels
 
     namelist /PARAM_ADVECT3D/ &

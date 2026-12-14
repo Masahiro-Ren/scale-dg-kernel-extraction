@@ -15,12 +15,16 @@ module mod_advect3d_eq_cuda
   public :: advect3d_eq_cuda_setup
   public :: advect3d_eq_cuda_fused_available
   public :: advect3d_eq_cuda_tensorcore_available
+  public :: advect3d_eq_cuda_kernel_available
   public :: cal_elembnd_flux_cuda
   public :: cal_dqdt_cuda
   public :: cal_dqdt_oddeven_cuda
   public :: cal_dqdt_tensorcore_cuda
+  public :: cal_dqdt_oddeven_tensorcore_cuda
   public :: cal_tend_fused_cuda
   public :: cal_tend_fused_oddeven_cuda
+  public :: cal_tend_fused_tensorcore_cuda
+  public :: cal_tend_fused_oddeven_tensorcore_cuda
   public :: copy_q_to_device
   public :: copy_dqdt_to_host
   public :: copy_ebnd_flux_to_host
@@ -69,6 +73,15 @@ contains
     return
   end function advect3d_eq_cuda_tensorcore_available
 
+  function advect3d_eq_cuda_kernel_available( kernel_type ) result( available )
+    implicit none
+    character(len=*), intent(in) :: kernel_type
+    logical :: available
+    !------------------------------------------------------------------------------
+    available = .false.
+    return
+  end function advect3d_eq_cuda_kernel_available
+
   subroutine cal_tend_fused_cuda()
     implicit none
     !------------------------------------------------------------------------------
@@ -82,6 +95,20 @@ contains
     call no_cuda()
     return
   end subroutine cal_tend_fused_oddeven_cuda
+
+  subroutine cal_tend_fused_tensorcore_cuda()
+    implicit none
+    !------------------------------------------------------------------------------
+    call no_cuda()
+    return
+  end subroutine cal_tend_fused_tensorcore_cuda
+
+  subroutine cal_tend_fused_oddeven_tensorcore_cuda()
+    implicit none
+    !------------------------------------------------------------------------------
+    call no_cuda()
+    return
+  end subroutine cal_tend_fused_oddeven_tensorcore_cuda
 
   subroutine cal_elembnd_flux_cuda()
     implicit none
@@ -110,6 +137,13 @@ contains
     call no_cuda()
     return
   end subroutine cal_dqdt_tensorcore_cuda
+
+  subroutine cal_dqdt_oddeven_tensorcore_cuda()
+    implicit none
+    !------------------------------------------------------------------------------
+    call no_cuda()
+    return
+  end subroutine cal_dqdt_oddeven_tensorcore_cuda
 
   subroutine copy_q_to_device( q )
     implicit none
